@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds bloodtools from this checkout and installs the binaries.
+# Builds bl-suite from this checkout and installs the binaries.
 # usage: ./install.sh [TOOL...]   (INSTALL_DIR overrides ~/.local/bin)
 set -eu
 

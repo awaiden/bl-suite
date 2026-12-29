@@ -1,4 +1,4 @@
-# bloodtools
+# bl-suite
 
 [`rs-suite`](https://github.com/awaiden/rs-suite) rewritten in [Blood](https://github.com/anomalyco/blood):
 nine Linux system utilities in one workspace.
@@ -23,8 +23,8 @@ nine Linux system utilities in one workspace.
 Needs Linux, Clang 16+ and [Blood](https://github.com/anomalyco/blood#get-started).
 
 ```sh
-git clone https://github.com/awaiden/bloodtools
-cd bloodtools
+git clone https://github.com/awaiden/bl-suite
+cd bl-suite
 ./install.sh            # all tools into ~/.local/bin
 ./install.sh bldu bltop # or only some
 ```

@@ -1,4 +1,4 @@
-/// Shared formatting, text and terminal helpers for every bloodtools program.
+/// Shared formatting, text and terminal helpers for every bl-suite program.
 namespace bl
 
 /// `n / div` in tenths, ties to even as Rust's `{:.1}` does. Splits off the whole part first
