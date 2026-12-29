@@ -1,0 +1,87 @@
+/// File discovery shared by `blfind` and `blgrep`.
+namespace bl
+
+/// One walked entry with a printable path.
+pub struct Found {
+    pub path: str
+    pub name: str
+    pub kind: std.sys.FileKind
+}
+
+/// Which parts of a tree to visit.
+pub struct WalkSpec {
+    pub hidden: bool = false
+    pub no_ignore: bool = false
+    pub depth: Option<u64> = .None
+    pub excludes: Vec<str> = []
+}
+
+/// Every entry below `roots`, honouring `.gitignore` unless `no_ignore`.
+pub fn walk_tree(roots: Vec<str>, spec: WalkSpec) -> Vec<Found> needs { std.sys.Fs } {
+    let paths: Vec<std.path.OsPath> = []
+    for r in roots { paths.push(std.path.OsPath.from_str(r)) }
+    let excludes: Vec<walk.Glob> = []
+    for e in spec.excludes { excludes.push(walk.Glob.parse(e)) }
+    let w = walk.Walk.new(walk.Options {
+        roots: paths,
+        hidden: spec.hidden,
+        no_ignore: spec.no_ignore,
+        max_depth: spec.depth,
+        excludes,
+    })
+    let out: Vec<Found> = []
+    while w.next() is .Some(e) {
+        let path = e.path.to_str_lossy()
+        if path.starts_with("./") {
+            let tail: view str = path[2..]
+            path = tail.to_owned()
+        }
+        // A directory root is the place being searched, not a result.
+        if e.depth == 0 && e.kind is .Dir { continue }
+        out.push(Found { path, name: e.name.to_str_lossy(), kind: e.kind })
+    }
+    out
+}
+
+/// Whether `text` contains an ASCII upper-case letter.
+pub fn has_upper(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 'A' && text.byte(i) <= 'Z' { return true }
+    }
+    false
+}
+
+/// Compiles a user pattern, or `.None` when it is not a valid regex.
+pub fn matcher(pattern: str, fold: bool, literal: bool) -> Option<regex.Matcher> {
+    let body = if literal { escape_regex(pattern) } else { pattern.clone() }
+    let full = if fold { "(?i)$body" } else { body }
+    try {
+        .Some(regex.Matcher.compile(full, regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+/// Backslash-escapes every regex metacharacter.
+pub fn escape_regex(text: str) -> str {
+    let special = "\\.+*?()|[]{}^$-#&~"
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        for k in 0..special.len() {
+            if special.byte(k) == b {
+                out.push_byte('\\')
+                break
+            }
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+test "escapes and folds" {
+    assert escape_regex("a.b(c)") == "a\\.b\\(c\\)"
+    assert matcher("a.c", false, true) is .Some(m) && m.find_bytes_at("abc", 0) is .None
+    assert matcher("ABC", true, false) is .Some(m) && m.find_bytes_at("xabc", 0) is .Some(_)
+    assert matcher("(", false, false) is .None
+}

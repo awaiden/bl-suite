@@ -1,0 +1,258 @@
+/// `blsvc`: systemd unit manager.
+namespace blsvc
+
+/// Inspect and manage systemd units.
+@derive(cli.Command)
+@cli.Command(name: "blsvc", version: "0.1.0")
+pub struct Args {
+    @cli.Command(help: "Manage user units")
+    user: bool = false,
+    @cli.Command(short: "a", help: "Include inactive units")
+    all: bool = false,
+    @cli.Command(short: "t", long: "type", help: "Unit type, such as service or timer")
+    unit_type: str = "",
+    @cli.Command(short: "s", help: "Filter by active or sub state")
+    state: str = "",
+    @cli.Command(short: "f", help: "Substring of name or description")
+    filter: str = "",
+    @cli.Command(help: "Print the table and exit (the default when piped)")
+    list: bool = false,
+    @cli.Command(help: "Output JSON")
+    json: bool = false,
+    @cli.Command(short: "n", help: "Show actions without running them")
+    dry_run: bool = false,
+    no_color: bool = false,
+}
+
+pub struct Unit {
+    pub name: str
+    pub load: str
+    pub active: str
+    pub sub: str
+    pub description: str
+}
+
+/// Parses `systemctl list-units --plain --no-legend`.
+pub fn parse_units(text: str) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    for line in text.lines() {
+        let w = bl.words(line)
+        // Failed units carry a leading bullet even in plain mode on some versions.
+        let first: u64 = if !w.is_empty() && !w[0].contains(".") { 1 } else { 0 }
+        if w.len() < first + 4 { continue }
+        let description = ""
+        for i in first + 4..w.len() {
+            if !description.is_empty() { description.push(" ") }
+            description.push(w[i])
+        }
+        out.push(Unit {
+            name: bl.clean(w[first]),
+            load: w[first + 1].clone(),
+            active: w[first + 2].clone(),
+            sub: w[first + 3].clone(),
+            description: bl.clean(description),
+        })
+    }
+    out
+}
+
+pub fn visible(u: Unit, state: str, filter: str) -> bool {
+    if !state.is_empty() && u.active != state && u.sub != state { return false }
+    filter.is_empty() || bl.lower("${u.name} ${u.description}").contains(bl.lower(filter))
+}
+
+/// The exact `systemctl` arguments of an action.
+pub fn action_args(verb: str, unit: str, user: bool) -> Vec<str> {
+    let args: Vec<str> = []
+    if user { args.push("--user") }
+    args.push("--no-ask-password")
+    args.push(verb.clone())
+    args.push("--")
+    args.push(unit.clone())
+    args
+}
+
+fn load(a: Args, all: bool) -> Vec<Unit> needs { std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = ["list-units", "--plain", "--no-legend", "--full", "--no-pager"]
+    if a.user { args.push("--user") }
+    if all { args.push("--all") }
+    if !a.unit_type.is_empty() { args.push("--type=${a.unit_type}") }
+    let ran = bl.exec("systemctl", args.view_of())
+    if !ran.ok { std.sys.Stdio.eprintln("blsvc: ${ran.err.trim()}") }
+    parse_units(ran.out)
+}
+
+pub fn row(u: Unit, color: bool) -> str {
+    let code = if u.active == "active" { "32" } else if u.active == "failed" { "31" } else if u.active == "inactive" { "2" } else { "33" }
+    "${bl.pad(bl.clip(u.name, 44), 44)} ${bl.paint(color, code, bl.pad(u.active, 10))} ${bl.pad(u.sub, 10)} ${u.description}"
+}
+
+fn head() -> str { "${bl.pad("UNIT", 44)} ${bl.pad("ACTIVE", 10)} ${bl.pad("SUB", 10)} DESCRIPTION" }
+
+pub fn json(units: Vec<Unit>, state: str, filter: str) -> str {
+    let items: Vec<str> = []
+    for i in 0..units.len() {
+        if !visible(units[i], state, filter) { continue }
+        items.push("  {\"unit\":${bl.json_str(units[i].name)},\"load\":${bl.json_str(units[i].load)},\"active\":${bl.json_str(units[i].active)},\"sub\":${bl.json_str(units[i].sub)},\"description\":${bl.json_str(units[i].description)}}")
+    }
+    "[\n${std.text.join(items, ",\n")}\n]\n"
+}
+
+/// `systemctl status` followed by the unit's latest journal lines.
+fn details(unit: str, user: bool) -> Vec<str> needs { std.sys.Process } {
+    let status: Vec<str> = ["status", "--no-pager", "--full", "--lines=0"]
+    let logs: Vec<str> = ["--no-pager", "-q", "-n", "100"]
+    if user {
+        status.push("--user")
+        logs.push("--user")
+    }
+    status.push("--")
+    status.push(unit.clone())
+    logs.push("-u")
+    logs.push(unit.clone())
+    let out: Vec<str> = []
+    // `status` exits non-zero for stopped units but still prints the report.
+    for line in bl.exec("systemctl", status.view_of()).out.lines() { out.push(bl.clean(line)) }
+    out.push("--- journal ---")
+    for line in bl.exec("journalctl", logs.view_of()).out.lines() { out.push(bl.clean(line)) }
+    out
+}
+
+fn verb_of(k: u8) -> str {
+    if k == 's' { "start" }
+    else if k == 'x' || k == 'S' { "stop" }
+    else if k == 'r' { "restart" }
+    else if k == 'l' { "reload" }
+    else if k == 'e' { "enable" }
+    else if k == 'd' { "disable" }
+    else { "" }
+}
+
+fn interactive(a: Args) needs { std.sys.Process, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let term = bl.term_open()?
+    let all = a.all
+    let units = load(a, all)
+    let filter = a.filter.clone()
+    let typing = false
+    let cursor = bl.Cursor {}
+    let pane: Vec<str> = []
+    let pane_cursor = bl.Cursor {}
+    let pending = ""
+    let target = ""
+    let note = ""
+    loop (run: bool = true) {
+        if !run { break }
+        let shown: Vec<u64> = []
+        let rows: Vec<str> = []
+        for i in 0..units.len() {
+            if !visible(units[i], a.state, filter) { continue }
+            shown.push(i)
+            rows.push(row(units[i], false))
+        }
+        let size = bl.term_size(term)
+        let page = bl.page_rows(size.1, 2)
+        bl.navigate(mut cursor, .Tick, shown.len(), page)
+        let foot = if !pending.is_empty() {
+            "$pending $target? y/N"
+        } else if typing {
+            "filter: $filter"
+        } else {
+            "q quit  enter details  / filter  a all  R refresh  s start  x stop  r restart  l reload  e/d enable/disable  $note"
+        }
+        if pane.is_empty() {
+            bl.term_draw(term, ["blsvc  ${shown.len()} units", head()], rows, cursor, foot)
+        } else {
+            bl.term_draw(term, ["blsvc  details", "esc back"], pane, pane_cursor, foot)
+        }
+        let key = bl.term_key(mut term, 3600000)
+        if key == .Tick { continue(true) }
+        if !pending.is_empty() {
+            if key == .Char('y') {
+                let args = action_args(pending, target, a.user)
+                if a.dry_run {
+                    note = "dry run: systemctl ${std.text.join(args, " ")}"
+                } else {
+                    let ran = bl.exec("systemctl", args.view_of())
+                    note = if ran.ok { "$pending ok" } else { bl.clean(ran.err.trim()) }
+                    units = load(a, all)
+                }
+            }
+            pending = ""
+            continue(true)
+        }
+        if typing {
+            typing = bl.edit_line(mut filter, key)
+            continue(true)
+        }
+        note = ""
+        if !pane.is_empty() {
+            if key == .Esc || key == .Back || key == .Char('q') {
+                pane = []
+            } else {
+                bl.navigate(mut pane_cursor, key, pane.len(), page)
+            }
+            continue(true)
+        }
+        match key {
+            .Enter => {
+                if cursor.sel < shown.len() {
+                    pane = details(units[shown[cursor.sel]].name, a.user)
+                    pane_cursor = bl.Cursor {}
+                }
+            }
+            .Char(k) => {
+                if k == 'q' { continue(false) }
+                if k == '/' { typing = true }
+                if k == 'a' {
+                    all = !all
+                    units = load(a, all)
+                }
+                if k == 'R' { units = load(a, all) }
+                let verb = verb_of(k)
+                if !verb.is_empty() && cursor.sel < shown.len() {
+                    pending = verb
+                    target = units[shown[cursor.sel]].name.clone()
+                }
+            }
+            _ => ()
+        }
+        bl.navigate(mut cursor, key, shown.len(), page)
+        continue(true)
+    }
+    bl.term_close(move term)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.sys.Stdio } {
+    try {
+        let a = cli.parse<Args>(std.os.args())?
+        if a.json {
+            bl.out(json(load(a, a.all), a.state, a.filter))
+        } else if a.list || !std.sys.Stdio.is_tty(1) {
+            let color = bl.color_on(a.no_color)
+            let out = "${bl.paint(color, "1", head())}\n"
+            let units = load(a, a.all)
+            for i in 0..units.len() {
+                if visible(units[i], a.state, a.filter) { out.push("${row(units[i], color)}\n") }
+            }
+            bl.out(out)
+        } else {
+            interactive(a)?
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blsvc: terminal error: $kind")
+            1
+        }
+        u => cli.report(u),
+    }
+}
+
+test "parses units and builds actions" {
+    let units = parse_units("ssh.service loaded active running OpenSSH server\n● x.service loaded failed failed X\n")
+    assert units.len() == 2 && units[0].description == "OpenSSH server" && units[1].name == "x.service"
+    assert visible(units[1], "failed", "") && !visible(units[0], "failed", "")
+    assert visible(units[0], "", "openssh")
+    assert action_args("stop", "-x.service", true) == ["--user", "--no-ask-password", "stop", "--", "-x.service"]
+    assert json(units, "", "ssh").contains("\"unit\":\"ssh.service\"")
+}

@@ -1,0 +1,236 @@
+/// `blfind`: file finder.
+namespace blfind
+
+/// Find files by name, type, size or age.
+@derive(cli.Command)
+@cli.Command(name: "blfind", version: "0.1.0")
+pub struct Args {
+    @cli.Command(positional: true, help: "[PATTERN] [PATH...]")
+    operands: Vec<str>,
+    @cli.Command(short: "g", help: "Match names by glob instead of regex")
+    glob: str = "",
+    @cli.Command(short: "e", help: "Extensions, comma separated")
+    extension: str = "",
+    @cli.Command(short: "t", long: "type", help: "Type: f, d or l")
+    kind: str = "",
+    @cli.Command(short: "H", help: "Include hidden entries")
+    hidden: bool = false,
+    @cli.Command(short: "I", help: "Ignore no ignore files")
+    no_ignore: bool = false,
+    @cli.Command(short: "d", help: "Maximum depth")
+    max_depth: Option<u64> = .None,
+    @cli.Command(short: "E", help: "Exclude globs, comma separated")
+    exclude: str = "",
+    @cli.Command(short: "S", help: "Size filter such as +10k or -1M")
+    size: str = "",
+    @cli.Command(help: "Modified within, such as 30m, 2h, 7d")
+    changed_within: str = "",
+    @cli.Command(short: "s", help: "Case sensitive (default: only when the pattern has capitals)")
+    case_sensitive: bool = false,
+    @cli.Command(short: "x", help: "Run a command for each match; {} is the path")
+    exec: str = "",
+    @cli.Command(short: "X", help: "Run a command once with every match")
+    exec_batch: str = "",
+    @cli.Command(short: "i", help: "Interactive fuzzy picker")
+    interactive: bool = false,
+}
+
+/// `+10k` -> at least, `-1M` -> at most, `5G` -> exactly. `.None` when unreadable.
+pub fn parse_size(text: str) -> Option<(u8, u64)> {
+    if text.is_empty() { return .None }
+    let op: u8 = text.byte(0)
+    let start: u64 = if op == '+' || op == '-' { 1 } else { 0 }
+    let digits = std.bytes.Bytes.new()
+    let unit: u64 = 1
+    for i in start..text.len() {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' {
+            digits.push_byte(b)
+        } else {
+            unit = match b {
+                'k' => 1024,
+                'K' => 1024,
+                'M' => 1048576,
+                'G' => 1073741824,
+                'b' => unit,
+                'B' => unit,
+                'i' => unit,
+                _ => 0,
+            }
+        }
+    }
+    if unit == 0 || digits.is_empty() { return .None }
+    .Some((if start == 1 { op } else { '=' }, bl.num(digits.to_str() ?? "") * unit))
+}
+
+/// `30m` -> seconds.
+pub fn parse_age(text: str) -> Option<u64> {
+    if text.len() < 2 { return .None }
+    let head: view str = text[..text.len() - 1]
+    let unit: u64 = match text.byte(text.len() - 1) {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
+        'w' => 604800,
+        _ => 0,
+    }
+    let n = bl.num(head)
+    if unit == 0 || n == 0 { .None } else { .Some(n * unit) }
+}
+
+fn extension_ok(name: str, wanted: str) -> bool {
+    if wanted.is_empty() { return true }
+    let lowered = bl.lower(name)
+    for ext in wanted.split(",") {
+        if lowered.ends_with(".${bl.lower(ext)}") { return true }
+    }
+    false
+}
+
+/// Replaces `{}`, `{/}`, `{//}`, `{.}` and `{/.}`; appends the path when none occurs.
+pub fn expand(template: Vec<str>, path: str) -> Vec<str> {
+    let parts = path.split("/")
+    let base = if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
+    let dir = if parts.len() > 1 { std.text.join(parts.slice(0, parts.len() - 1), "/") } else { "." }
+    let stem_of = base.split(".")
+    let base_stem = if stem_of.len() > 1 && !base.starts_with(".") { std.text.join(stem_of.slice(0, stem_of.len() - 1), ".") } else { base.clone() }
+    let full_stem = if parts.len() > 1 { "$dir/$base_stem" } else { base_stem.clone() }
+    let used = false
+    let out: Vec<str> = []
+    for word in template {
+        let next = word.replace("{//}", dir).replace("{/.}", base_stem).replace("{/}", base).replace("{.}", full_stem).replace("{}", path).clone()
+        if next != word { used = true }
+        out.push(move next)
+    }
+    if !used { out.push(path.clone()) }
+    out
+}
+
+fn run(words: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if words.is_empty() { return false }
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    try {
+        std.sys.Process.run_status(cmd)?.status is .Code(0)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blfind: ${words[0]}: $kind")
+            false
+        },
+    }
+}
+
+/// Matching paths, in walk order.
+pub fn search(a: Args) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    // With a glob every operand is a path; otherwise the first one is the pattern.
+    let pattern = if a.glob.is_empty() && !a.operands.is_empty() { a.operands[0].clone() } else { "" }
+    let roots: Vec<str> = []
+    let first: u64 = if a.glob.is_empty() { 1 } else { 0 }
+    for i in first..a.operands.len() { roots.push(a.operands[i].clone()) }
+    if roots.is_empty() { roots.push(".") }
+
+    let re: Option<regex.Matcher> = .None
+    if !pattern.is_empty() {
+        re = bl.matcher(pattern, !a.case_sensitive && !bl.has_upper(pattern), false)
+        if re is .None {
+            std.sys.Stdio.eprintln("blfind: invalid regex: $pattern")
+            std.sys.Process.exit(2)
+        }
+    }
+    let size = parse_size(a.size)
+    let age = parse_age(a.changed_within)
+    if (!a.size.is_empty() && size is .None) || (!a.changed_within.is_empty() && age is .None) {
+        std.sys.Stdio.eprintln("blfind: bad --size or --changed-within value")
+        std.sys.Process.exit(2)
+    }
+    let excludes: Vec<str> = []
+    for e in a.exclude.split(",") {
+        if !e.is_empty() { excludes.push(e.clone()) }
+    }
+    let glob = walk.Glob.parse(a.glob)
+    let now = std.sys.Clock.wall()
+    let out: Vec<str> = []
+    let spec = bl.WalkSpec { hidden: a.hidden, no_ignore: a.no_ignore, depth: a.max_depth, excludes }
+    for f in bl.walk_tree(roots, spec) {
+        if !a.kind.is_empty() {
+            let kind = match f.kind {
+                .File => "f",
+                .Dir => "d",
+                .Symlink => "l",
+                .Other => "o",
+            }
+            if a.kind != kind { continue }
+        }
+        if !a.glob.is_empty() {
+            let entry_kind: walk.EntryKind = if f.kind is .Dir { .Dir } else { .File }
+            if !glob.matches(f.name, entry_kind) { continue }
+        }
+        if re is .Some(m) && m.find_bytes_at(f.name, 0) is .None { continue }
+        if !extension_ok(f.name, a.extension) { continue }
+        if size is .Some(_) || age is .Some(_) {
+            let st = (try std.sys.Fs.lstat(f.path)).ok()
+            let .Some(info) = st else { continue }
+            if size is .Some(limit) {
+                if !(f.kind is .File) { continue }
+                if limit.0 == '+' && info.len < limit.1 { continue }
+                if limit.0 == '-' && info.len > limit.1 { continue }
+                if limit.0 == '=' && info.len != limit.1 { continue }
+            }
+            if age is .Some(secs) && (now.ns - info.modified.ns) / 1_000_000_000 > secs.to_i64() { continue }
+        }
+        out.push(f.path.clone())
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Process } {
+    try {
+        let a = cli.parse<Args>(std.os.args())?
+        let found = search(a)
+        if a.interactive {
+            if bl.pick(found)? is .Some(path) { bl.out("$path\n") } else { return 1 }
+        } else if !a.exec_batch.is_empty() {
+            let words = bl.words(a.exec_batch)
+            for p in found { words.push(p.clone()) }
+            if !found.is_empty() && !run(words) { return 1 }
+        } else if !a.exec.is_empty() {
+            let template = bl.words(a.exec)
+            let ok = true
+            for p in found {
+                if !run(expand(template, p)) { ok = false }
+            }
+            if !ok { return 1 }
+        } else {
+            let text = std.bytes.Bytes.new()
+            for p in found {
+                text.push_str(p)
+                text.push_byte('\n')
+            }
+            bl.out(text.to_str() ?? "")
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blfind: terminal error: $kind")
+            1
+        }
+        u => cli.report(u),
+    }
+}
+
+test "size and age filters" {
+    assert parse_size("+10k") == .Some(('+', 10240))
+    assert parse_size("-1M") == .Some(('-', 1048576))
+    assert parse_size("x") == .None
+    assert parse_age("2h") == .Some(7200)
+    assert parse_age("2") == .None
+}
+
+test "placeholders" {
+    let out = expand(["cp", "{}", "{.}.bak", "{/}", "{//}", "{/.}"], "a/b/c.txt")
+    assert out == ["cp", "a/b/c.txt", "a/b/c.bak", "c.txt", "a/b", "c"]
+    assert expand(["wc"], "x") == ["wc", "x"]
+}

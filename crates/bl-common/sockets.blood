@@ -1,0 +1,205 @@
+/// `/proc/net` socket tables, shared by `blsock` and `blnet`.
+namespace bl
+
+pub struct Socket {
+    pub proto: str
+    pub state: str
+    pub local: str
+    pub remote: str
+    pub recv_q: u64
+    pub send_q: u64
+    pub inode: u64
+    pub pid: u64 = 0
+    pub process: str = ""
+}
+
+pub fn hex(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { 0 }
+        n = n * 16 + d.to_u64()
+    }
+    n
+}
+
+/// Bytes of one 32-bit word as the kernel prints it on little-endian machines.
+fn word_bytes(word: str) -> Vec<u64> {
+    let n = hex(word)
+    [n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255]
+}
+
+fn hex_group(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let started = false
+    for k in 0..4u64 {
+        let d = (n >> (12 - k * 4)) & 15
+        if d > 0 || started || k == 3 {
+            out.push_byte(digits.byte(d))
+            started = true
+        }
+    }
+    out.to_str() ?? "0"
+}
+
+/// Renders an IPv6 address, collapsing the longest run of zero groups.
+pub fn ipv6(groups: Vec<u64>) -> str {
+    let best: u64 = 0
+    let best_len: u64 = 0
+    let run: u64 = 0
+    for i in 0..8u64 {
+        if groups[i] == 0 {
+            run += 1
+            if run > best_len && run > 1 {
+                best_len = run
+                best = i + 1 - run
+            }
+        } else {
+            run = 0
+        }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < 8 {
+        if best_len > 0 && i == best {
+            out.push("::")
+            i += best_len
+            continue
+        }
+        if !out.is_empty() && !out.ends_with(":") { out.push(":") }
+        out.push(hex_group(groups[i]))
+        i += 1
+    }
+    out
+}
+
+/// `0100007F:1F90` -> `127.0.0.1:8080`; a zero port prints as `*`.
+pub fn address(text: str) -> str {
+    let parts = text.split(":")
+    if parts.len() != 2 { return text.clone() }
+    let port = hex(parts[1])
+    let shown = if port == 0 { "*" } else { "$port" }
+    let ip = parts[0].clone()
+    if ip.len() == 8 {
+        let b = word_bytes(ip)
+        "${b[0]}.${b[1]}.${b[2]}.${b[3]}:$shown"
+    } else if ip.len() == 32 {
+        let groups: Vec<u64> = []
+        for w in 0..4u64 {
+            let word: view str = ip[w * 8..w * 8 + 8]
+            let b = word_bytes(word.to_owned())
+            groups.push(b[0] * 256 + b[1])
+            groups.push(b[2] * 256 + b[3])
+        }
+        let v6 = ipv6(groups)
+        "[$v6]:$shown"
+    } else {
+        text.clone()
+    }
+}
+
+pub fn tcp_state(code: u64) -> str {
+    match code {
+        1 => "ESTAB",
+        2 => "SYN-SENT",
+        3 => "SYN-RECV",
+        4 => "FIN-WAIT-1",
+        5 => "FIN-WAIT-2",
+        6 => "TIME-WAIT",
+        7 => "UNCONN",
+        8 => "CLOSE-WAIT",
+        9 => "LAST-ACK",
+        10 => "LISTEN",
+        11 => "CLOSING",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Parses `/proc/net/{tcp,tcp6,udp,udp6}` text.
+pub fn parse_inet(proto: str, text: str) -> Vec<Socket> {
+    let out: Vec<Socket> = []
+    let lines = text.lines()
+    for i in 1..lines.len() {
+        let w = words(lines[i])
+        if w.len() < 10 { continue }
+        let queues = w[4].split(":")
+        if queues.len() != 2 { continue }
+        out.push(Socket {
+            proto: proto.clone(),
+            state: tcp_state(hex(w[3])),
+            local: address(w[1]),
+            remote: address(w[2]),
+            recv_q: hex(queues[1]),
+            send_q: hex(queues[0]),
+            inode: num(w[9]),
+        })
+    }
+    out
+}
+
+/// Parses `/proc/net/unix` text.
+pub fn parse_unix(text: str) -> Vec<Socket> {
+    let out: Vec<Socket> = []
+    let lines = text.lines()
+    for i in 1..lines.len() {
+        let w = words(lines[i])
+        if w.len() < 7 { continue }
+        let listening = hex(w[3]) & 0x10000 != 0
+        let state = if listening { "LISTEN" } else if hex(w[5]) == 3 { "ESTAB" } else { "UNCONN" }
+        out.push(Socket {
+            proto: "unix",
+            state,
+            local: if w.len() > 7 { clean(w[7]) } else { "*" },
+            remote: "*",
+            recv_q: 0,
+            send_q: 0,
+            inode: num(w[6]),
+        })
+    }
+    out
+}
+
+/// Every socket of the requested families, without process attribution.
+pub fn sockets(tcp: bool, udp: bool, unix: bool) -> Vec<Socket> needs { std.sys.Fs } {
+    let out: Vec<Socket> = []
+    if tcp {
+        out.append_move(parse_inet("tcp", slurp("/proc/net/tcp")))
+        out.append_move(parse_inet("tcp6", slurp("/proc/net/tcp6")))
+    }
+    if udp {
+        out.append_move(parse_inet("udp", slurp("/proc/net/udp")))
+        out.append_move(parse_inet("udp6", slurp("/proc/net/udp6")))
+    }
+    if unix { out.append_move(parse_unix(slurp("/proc/net/unix"))) }
+    out
+}
+
+/// Fills in the owning process where this user may see it.
+pub fn attribute(mut list: Vec<Socket>) needs { std.sys.Fs } {
+    let owners = socket_owners()
+    let names: Map<u64, str> = Map.new()
+    for s in mut list {
+        if owners.lookup(s.inode) is .Some(pid) {
+            s.pid = pid
+            if !names.contains(pid) { names.insert(pid, clean(slurp("/proc/$pid/comm").trim())) }
+            s.process = names.lookup(pid) ?? ""
+        }
+    }
+}
+
+test "decodes addresses" {
+    assert address("0100007F:1F90") == "127.0.0.1:8080"
+    assert address("00000000:0000") == "0.0.0.0:*"
+    assert address("00000000000000000000000001000000:0050") == "[::1]:80"
+    assert address("00000000000000000000000000000000:0000") == "[::]:*"
+}
+
+test "parses socket tables" {
+    let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000001 00:00000000 00000000  1000        0 4242 1\n"
+    let t = parse_inet("tcp", tcp)
+    assert t.len() == 1 && t[0].state == "LISTEN" && t[0].inode == 4242 && t[0].recv_q == 1
+    let unix = "Num RefCount Protocol Flags Type St Inode Path\nffff: 00000002 00000000 00010000 0001 01 99 /run/x\n"
+    let u = parse_unix(unix)
+    assert u[0].state == "LISTEN" && u[0].local == "/run/x" && u[0].inode == 99
+}

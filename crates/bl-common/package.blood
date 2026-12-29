@@ -1,0 +1,9 @@
+Package {
+    name: "bl-common"
+    caps: [.Env, .Fs, .Process, .Stdio, .Tty, .Scheduler]
+    version: "0.1.0"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

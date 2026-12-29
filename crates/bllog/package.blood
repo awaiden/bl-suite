@@ -1,0 +1,9 @@
+Package {
+    name: "bllog"
+    version: "0.1.0"
+    entry: "bllog.main"
+    deps: [
+        Dep { name: "bl-common", caps: [.Env, .Fs, .Process, .Stdio, .Tty, .Scheduler], allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "blsvc"
+    version: "0.1.0"
+    entry: "blsvc.main"
+    deps: [
+        Dep { name: "bl-common", caps: [.Env, .Fs, .Process, .Stdio, .Tty, .Scheduler], allow_ffi: true }
+    ]
+}

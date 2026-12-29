@@ -1,0 +1,199 @@
+/// `blfetch`: system information.
+namespace blfetch
+
+/// System information fetcher.
+@derive(cli.Command)
+@cli.Command(name: "blfetch", version: "0.1.0")
+pub struct Args {
+    @cli.Command(short: "j", help: "Output JSON")
+    json: bool = false,
+    no_color: bool = false,
+    no_logo: bool = false,
+}
+
+pub struct Item {
+    pub key: str
+    pub value: str
+}
+
+fn add(mut items: Vec<Item>, key: str, value: str) {
+    if !value.is_empty() { items.push(Item { key: key.clone(), value: bl.clean(value) }) }
+}
+
+/// Value of a `KEY="value"` line of `/etc/os-release`.
+pub fn os_field(text: str, key: str) -> str {
+    for line in text.lines() {
+        if line.starts_with("$key=") {
+            let out = std.bytes.Bytes.new()
+            for i in key.len() + 1..line.len() {
+                if line.byte(i) != '"' { out.push_byte(line.byte(i)) }
+            }
+            return out.to_str() ?? ""
+        }
+    }
+    ""
+}
+
+fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+fn cpu_model() -> str needs { std.sys.Fs } {
+    let info = bl.slurp("/proc/cpuinfo")
+    let model = ""
+    let threads: u64 = 0
+    for line in info.lines() {
+        if line.starts_with("processor") { threads += 1 }
+        if model.is_empty() && line.starts_with("model name") {
+            let parts = line.split(":")
+            if parts.len() > 1 { model = parts[1].trim().clone() }
+        }
+    }
+    if model.is_empty() { return "" }
+    "$model ($threads)"
+}
+
+fn gpus() -> str needs { std.sys.Process } {
+    let names: Vec<str> = []
+    for line in bl.capture("lspci", []).lines() {
+        if line.contains("VGA compatible") || line.contains("3D controller") || line.contains("Display controller") {
+            let parts = line.split(": ")
+            if parts.len() > 1 { names.push(parts[1].clone()) }
+        }
+    }
+    std.text.join(names, ", ")
+}
+
+fn packages() -> str needs { std.sys.Process } {
+    let managers = [("rpm", "rpm"), ("dpkg-query", "dpkg"), ("pacman", "pacman"), ("flatpak", "flatpak")]
+    let found: Vec<str> = []
+    for i in 0..managers.len() {
+        let program = managers[i].0
+        let args = if program == "rpm" { "-qa" } else if program == "pacman" { "-Qq" } else if program == "flatpak" { "list" } else { "-W" }
+        let n = bl.capture(program, [args]).lines().len()
+        if n > 0 { found.push("$n (${managers[i].1})") }
+    }
+    std.text.join(found, ", ")
+}
+
+/// `used / total (percent)`.
+pub fn usage(used: u64, total: u64) -> str {
+    if total == 0 { return "" }
+    "${bl.human(used)} / ${bl.human(total)} (${used * 100 / total}%)"
+}
+
+fn disk() -> str needs { std.sys.Process } {
+    let lines = bl.capture("df", ["-Pk", "/"]).lines()
+    if lines.len() < 2 { return "" }
+    let w = bl.words(lines[1])
+    if w.len() < 3 { return "" }
+    usage(bl.num(w[2]) * 1024, bl.num(w[1]) * 1024)
+}
+
+pub fn collect() -> Vec<Item> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let items: Vec<Item> = []
+    let release = bl.slurp("/etc/os-release")
+    add(mut items, "OS", os_field(release, "PRETTY_NAME"))
+    let model = bl.slurp("/sys/class/dmi/id/product_name").trim().clone()
+    let version = bl.slurp("/sys/class/dmi/id/product_version").trim().clone()
+    add(mut items, "Host", "$model $version".trim())
+    add(mut items, "Kernel", bl.slurp("/proc/sys/kernel/osrelease").trim())
+    let up = bl.slurp("/proc/uptime").split(".")
+    if !up.is_empty() { add(mut items, "Uptime", bl.duration(bl.num(up[0]))) }
+    add(mut items, "Packages", packages())
+    add(mut items, "Shell", file_name(env("SHELL")))
+    let modes: Vec<str> = []
+    try {
+        for e in std.sys.Fs.list("/sys/class/drm")? {
+            if bl.slurp("/sys/class/drm/${e.name}/status").trim() == "connected" {
+                let lines = bl.slurp("/sys/class/drm/${e.name}/modes").lines()
+                if !lines.is_empty() { modes.push(lines[0].clone()) }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    add(mut items, "Resolution", std.text.join(modes, ", "))
+    add(mut items, "DE", env("XDG_CURRENT_DESKTOP"))
+    add(mut items, "WM", env("XDG_SESSION_TYPE"))
+    let terminal = env("TERM_PROGRAM")
+    add(mut items, "Terminal", if terminal.is_empty() { env("TERM") } else { terminal })
+    add(mut items, "CPU", cpu_model())
+    add(mut items, "GPU", gpus())
+    let mem = bl.slurp("/proc/meminfo")
+    let total = bl.first_num(bl.field(mem, "MemTotal")) * 1024
+    add(mut items, "Memory", usage(total.saturating_sub(bl.first_num(bl.field(mem, "MemAvailable")) * 1024), total))
+    add(mut items, "Disk (/)", disk())
+    items
+}
+
+/// Small ASCII logo picked from the `os-release` id.
+pub fn logo(id: str) -> Vec<str> {
+    let art = match id {
+        "fedora" => "      _____\n     /   __)\\\n     |  /  \\ \\\n  ___|  |__/ /\n / (_    _)_/\n/ /  |  |\n\\ \\__/  |\n \\(_____/",
+        "arch" => "       /\\\n      /  \\\n     /\\   \\\n    /      \\\n   /   ,,   \\\n  /   |  |  -\\\n /_-''    ''-_\\",
+        "ubuntu" => "         _\n     ---(_)\n _/  ---  \\\n(_) |   |\n  \\  --- _/\n     ---(_)",
+        "debian" => "  _____\n /  __ \\\n|  /    |\n|  \\___-\n-_\n  --_",
+        _ => "    .--.\n   |o_o |\n   |:_/ |\n  //   \\ \\\n (|     | )\n/'\\_   _/`\\\n\\___)=(___/",
+    }
+    art.lines()
+}
+
+pub fn render(title: str, items: Vec<Item>, art: Vec<str>, color: bool) -> str {
+    let right: Vec<str> = [bl.paint(color, "1;36", title), std.text.repeat("-", bl.cells(title))]
+    for i in 0..items.len() { right.push("${bl.paint(color, "1;36", items[i].key)}: ${items[i].value}") }
+    right.push("")
+    let swatch = ""
+    if color {
+        for i in 0..8u64 { swatch.push("\x1b[4${i}m   \x1b[0m") }
+    }
+    right.push(move swatch)
+    let width: u64 = 0
+    for line in art { width = std.num.max(width, bl.cells(line)) }
+    let out = ""
+    for i in 0..std.num.max(art.len(), right.len()) {
+        if width > 0 {
+            let left = if i < art.len() { art[i].clone() } else { "" }
+            out.push("${bl.paint(color, "34", bl.pad(left, width))}   ")
+        }
+        if i < right.len() { out.push(right[i]) }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn render_json(items: Vec<Item>) -> str {
+    let fields: Vec<str> = []
+    for i in 0..items.len() { fields.push("  ${bl.json_str(items[i].key)}: ${bl.json_str(items[i].value)}") }
+    "{\n${std.text.join(fields, ",\n")}\n}\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    try {
+        let a = cli.parse<Args>(std.os.args())?
+        let items = collect()
+        if a.json {
+            bl.out(render_json(items))
+        } else {
+            let host = bl.slurp("/proc/sys/kernel/hostname").trim().clone()
+            let title = "${env("USER")}@$host"
+            let art: Vec<str> = if a.no_logo { [] } else { logo(os_field(bl.slurp("/etc/os-release"), "ID")) }
+            bl.out(render(title, items, art, bl.color_on(a.no_color)))
+        }
+        0
+    } catch {
+        u => cli.report(u),
+    }
+}
+
+test "os-release fields and rendering" {
+    assert os_field("ID=fedora\nPRETTY_NAME=\"Fedora 44\"\n", "PRETTY_NAME") == "Fedora 44"
+    assert usage(512, 1024) == "512 B / 1.0 KiB (50%)"
+    assert usage(1, 0) == ""
+    let items: Vec<Item> = [Item { key: "OS", value: "x\"y" }]
+    assert render("me@box", items, [], false).starts_with("me@box\n------\nOS: x\"y\n")
+    assert render_json(items) == "{\n  \"OS\": \"x\\\"y\"\n}\n"
+}

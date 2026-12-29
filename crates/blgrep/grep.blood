@@ -1,0 +1,290 @@
+/// `blgrep`: parallel content search.
+namespace blgrep
+
+/// Search file contents with a regular expression.
+@derive(cli.Command)
+@cli.Command(name: "blgrep", version: "0.1.0")
+pub struct Args {
+    @cli.Command(positional: true, help: "PATTERN [PATH...]; `-` reads stdin")
+    operands: Vec<str>,
+    @cli.Command(short: "F", help: "Treat the pattern as a literal string")
+    fixed_strings: bool = false,
+    @cli.Command(short: "i", help: "Ignore case")
+    ignore_case: bool = false,
+    @cli.Command(short: "S", help: "Ignore case unless the pattern has capitals")
+    smart_case: bool = false,
+    @cli.Command(short: "n", help: "Show line numbers")
+    line_number: bool = false,
+    @cli.Command(short: "H", help: "Always show file names")
+    with_filename: bool = false,
+    @cli.Command(help: "Never show file names")
+    no_filename: bool = false,
+    @cli.Command(short: "A", help: "Lines after each match")
+    after_context: u64 = 0,
+    @cli.Command(short: "B", help: "Lines before each match")
+    before_context: u64 = 0,
+    @cli.Command(short: "C", help: "Lines around each match")
+    context: u64 = 0,
+    @cli.Command(help: "Search hidden files")
+    hidden: bool = false,
+    @cli.Command(help: "Search ignored files")
+    no_ignore: bool = false,
+    @cli.Command(short: "g", help: "Globs, comma separated; prefix ! to exclude")
+    glob: str = "",
+    max_depth: Option<u64> = .None,
+    @cli.Command(short: "l", help: "List files with matches")
+    files_with_matches: bool = false,
+    @cli.Command(short: "c", help: "Count matching lines per file")
+    count: bool = false,
+    @cli.Command(help: "One JSON object per match")
+    json: bool = false,
+    no_color: bool = false,
+    @cli.Command(long: "interactive", help: "Pick a match interactively")
+    tui: bool = false,
+}
+
+/// How matching lines are printed.
+@derive(Copy)
+pub struct Style {
+    pub number: bool
+    pub name: bool
+    pub before: u64
+    pub after: u64
+    pub list: bool
+    pub count: bool
+    pub json: bool
+    pub color: bool
+}
+
+struct Job {
+    files: Vec<str>
+    pattern: str
+    fold: bool
+    literal: bool
+    style: Style
+}
+
+fn lossy(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+/// Splits into lines without their `\n` / `\r\n`, as `(start, end)` offsets.
+pub fn line_spans(data: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == '\n' {
+            let end = if i > start && data[i - 1] == '\r' { i - 1 } else { i }
+            out.push((start, end))
+            start = i + 1
+        }
+    }
+    if start < data.len() { out.push((start, data.len())) }
+    out
+}
+
+fn is_binary(data: [u8]) -> bool {
+    for i in 0..std.num.min(data.len(), 8192) {
+        if data[i] == 0 { return true }
+    }
+    false
+}
+
+fn highlight(line: [u8], m: regex.Matcher) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let .Some(span) = m.find_bytes_at(line, at) else { break }
+        if span.hi == span.lo { break }
+        out.push(lossy(line[at..span.lo]))
+        out.push("\x1b[1;31m${lossy(line[span.lo..span.hi])}\x1b[0m")
+        at = span.hi
+    }
+    out.push(lossy(line[at..]))
+    out
+}
+
+/// The report for one file's contents; empty when nothing matches.
+pub fn search_data(path: str, data: [u8], m: regex.Matcher, style: Style) -> str {
+    if is_binary(data) { return "" }
+    let spans = line_spans(data)
+    let hits: Vec<u64> = []
+    for i in 0..spans.len() {
+        if m.find_bytes_at(data[spans[i].0..spans[i].1], 0) is .Some(_) { hits.push(i) }
+    }
+    if hits.is_empty() { return "" }
+    let shown = bl.clean(path)
+    if style.list { return "${bl.paint(style.color, "35", shown)}\n" }
+    if style.count {
+        return if style.name { "${bl.paint(style.color, "35", shown)}:${hits.len()}\n" } else { "${hits.len()}\n" }
+    }
+    let out = ""
+    let next_line: u64 = 0
+    let hit_at: u64 = 0
+    let context = style.before > 0 || style.after > 0
+    for i in hits {
+        let from = std.num.max(next_line, i.saturating_sub(style.before))
+        let to = std.num.min(spans.len(), i + style.after + 1)
+        if context && next_line > 0 && from > next_line { out.push("--\n") }
+        for k in from..to {
+            while hit_at < hits.len() && hits[hit_at] < k { hit_at += 1 }
+            let is_hit = hit_at < hits.len() && hits[hit_at] == k
+            let line = data[spans[k].0..spans[k].1]
+            if style.json {
+                if is_hit { out.push("{\"path\":${bl.json_str(path)},\"line\":${k + 1},\"text\":${bl.json_str(lossy(line))}}\n") }
+                continue
+            }
+            let sep = if is_hit { ":" } else { "-" }
+            if style.name { out.push("${bl.paint(style.color, "35", shown)}$sep") }
+            if style.number { out.push("${bl.paint(style.color, "32", "${k + 1}")}$sep") }
+            if style.color && is_hit { out.push(highlight(line, m)) } else { out.push(lossy(line)) }
+            out.push("\n")
+        }
+        if to > next_line { next_line = to }
+    }
+    out
+}
+
+fn search_job(job: Job) -> str needs { std.sys.Fs } {
+    let .Some(m) = bl.matcher(job.pattern, job.fold, job.literal) else { return "" }
+    let out = ""
+    for path in job.files {
+        try {
+            let data = std.sys.Fs.read(path)?
+            out.push(search_data(path, data.view_of(), m, job.style))
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+    }
+    out
+}
+
+/// Keeps a file when it matches an include glob (if any) and no `!` glob.
+pub fn glob_ok(globs: str, path: str, name: str) -> bool {
+    if globs.is_empty() { return true }
+    let included = false
+    let any_include = false
+    for g in globs.split(",") {
+        if g.starts_with("!") {
+            let body: view str = g[1..]
+            let pattern = walk.Glob.parse(body.to_owned())
+            if pattern.matches(name, .File) || pattern.matches(path, .File) { return false }
+        } else {
+            any_include = true
+            let pattern = walk.Glob.parse(g)
+            if pattern.matches(name, .File) || pattern.matches(path, .File) { included = true }
+        }
+    }
+    included || !any_include
+}
+
+fn files_of(a: Args, roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let spec = bl.WalkSpec { hidden: a.hidden, no_ignore: a.no_ignore, depth: a.max_depth }
+    for f in bl.walk_tree(roots, spec) {
+        if f.kind is .File && glob_ok(a.glob, f.path, f.name) { files.push(f.path.clone()) }
+    }
+    files
+}
+
+/// Searches `files` on every thread, keeping walk order in the output.
+pub fn search_files(files: Vec<str>, pattern: str, fold: bool, literal: bool, style: Style) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    // Small chunks balance uneven file sizes; the matcher is compiled once per chunk.
+    let jobs: Vec<Job> = []
+    let chunk: Vec<str> = []
+    for i in 0..files.len() {
+        chunk.push(files[i].clone())
+        if chunk.len() == 64 || i + 1 == files.len() {
+            jobs.push(Job { files: std.mem.take(mut chunk), pattern: pattern.clone(), fold, literal, style })
+        }
+    }
+    let parts = std.tasks.par_map_dynamic(jobs.view_of(), 1, { job => search_job(job) })
+    let out = std.bytes.Bytes.new()
+    for p in parts { out.push_str(p) }
+    out.to_str() ?? ""
+}
+
+fn read_stdin() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf
+}
+
+/// Stdin is searched when piped or redirected and no path was given.
+fn stdin_has_data() -> bool needs { std.sys.Fs } {
+    let .Some(st) = std.sys.stdin_stat() else { return false }
+    let kind = st.mode & 0o170000
+    kind == 0o010000 || kind == 0o100000
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Process } {
+    try {
+        let a = cli.parse<Args>(std.os.args())?
+        if a.operands.is_empty() {
+            std.sys.Stdio.eprintln("blgrep: missing PATTERN")
+            return 2
+        }
+        let pattern = a.operands[0].clone()
+        let fold = a.ignore_case || (a.smart_case && !bl.has_upper(pattern))
+        let .Some(m) = bl.matcher(pattern, fold, a.fixed_strings) else {
+            std.sys.Stdio.eprintln("blgrep: invalid regex: $pattern")
+            return 2
+        }
+        let roots: Vec<str> = []
+        for i in 1..a.operands.len() { roots.push(a.operands[i].clone()) }
+        let from_stdin = (roots.len() == 1 && roots[0] == "-") || (roots.is_empty() && stdin_has_data())
+        if roots.is_empty() { roots.push(".") }
+        let single = from_stdin || (roots.len() == 1 && std.sys.Fs.stat(roots[0])?.kind is .File)
+        let around = a.context
+        let style = Style {
+            number: a.line_number || a.tui,
+            name: (a.with_filename || !single || a.tui) && !a.no_filename,
+            before: std.num.max(a.before_context, around),
+            after: std.num.max(a.after_context, around),
+            list: a.files_with_matches,
+            count: a.count,
+            json: a.json,
+            color: !a.tui && !a.json && bl.color_on(a.no_color),
+        }
+        let out = ""
+        if from_stdin {
+            let data = read_stdin()?
+            out = search_data("<stdin>", data.view_of(), m, style)
+        } else {
+            provide { std.tasks.PoolTasks } {
+                out = search_files(files_of(a, roots), pattern, fold, a.fixed_strings, style)
+            }
+        }
+        if out.is_empty() { return 1 }
+        if a.tui {
+            if bl.pick(out.lines())? is .Some(line) { bl.out("$line\n") } else { return 1 }
+        } else {
+            bl.out(out)
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("blgrep: $path: $kind")
+            2
+        }
+        u => cli.report(u),
+    }
+}
+
+test "lines, context and counts" {
+    let data: Vec<u8> = b"one\ntwo\r\nthree\nfour\nfive\nsix two\n"
+    assert line_spans(data.view_of()).len() == 6
+    let .Some(m) = bl.matcher("two", false, false) else { return }
+    let style = Style { number: true, name: true, before: 1, after: 0, list: false, count: false, json: false, color: false }
+    assert search_data("f", data.view_of(), m, style) == "f-1-one\nf:2:two\n--\nf-5-five\nf:6:six two\n"
+    let counting = Style { count: true, ..style }
+    assert search_data("f", data.view_of(), m, counting) == "f:2\n"
+    let binary: Vec<u8> = b"two\x00"
+    assert search_data("f", binary.view_of(), m, style) == ""
+}
+
+test "globs include and exclude" {
+    assert glob_ok("*.rs", "a/x.rs", "x.rs")
+    assert !glob_ok("*.rs", "a/x.py", "x.py")
+    assert !glob_ok("!*.rs", "a/x.rs", "x.rs")
+    assert glob_ok("!target/**", "src/x.rs", "x.rs")
+    assert !glob_ok("!target/**", "target/x.rs", "x.rs")
+}

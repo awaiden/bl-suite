@@ -1,0 +1,260 @@
+/// `blsock`: socket explorer.
+namespace blsock
+
+/// Socket and connection explorer.
+@derive(cli.Command)
+@cli.Command(name: "blsock", version: "0.1.0")
+pub struct Args {
+    @cli.Command(short: "t", help: "TCP sockets")
+    tcp: bool = false,
+    @cli.Command(short: "u", help: "UDP sockets")
+    udp: bool = false,
+    @cli.Command(short: "x", help: "UNIX sockets")
+    unix: bool = false,
+    @cli.Command(short: "l", help: "Listening sockets only")
+    listening: bool = false,
+    @cli.Command(short: "a", help: "Listening and non-listening sockets")
+    all: bool = false,
+    @cli.Command(short: "p", help: "Show the owning process")
+    processes: bool = false,
+    @cli.Command(short: "s", help: "Print summary counts")
+    summary: bool = false,
+    @cli.Command(help: "Filter by state, such as estab or listen")
+    state: str = "",
+    @cli.Command(help: "proto, state, recv-q, send-q, local, remote, pid or process")
+    sort: str = "proto",
+    @cli.Command(short: "r", help: "Reverse the order")
+    reverse: bool = false,
+    @cli.Command(short: "f", help: "Substring filter")
+    filter: str = "",
+    @cli.Command(help: "Output JSON")
+    json: bool = false,
+    no_color: bool = false,
+    @cli.Command(help: "Interactive mode")
+    tui: bool = false,
+    @cli.Command(short: "d", help: "Refresh interval in milliseconds")
+    delay: u64 = 1000,
+}
+
+/// What to show.
+pub struct View {
+    pub tcp: bool
+    pub udp: bool
+    pub unix: bool
+    pub listening: bool
+    pub all: bool
+    pub state: str
+    pub sort: str
+    pub reverse: bool
+    pub filter: str
+}
+
+fn state_matches(state: str, wanted: str) -> bool {
+    let a = bl.lower(state).replace("-", "")
+    let b = bl.lower(wanted).replace("-", "").replace("_", "")
+    a == b || (b == "established" && a == "estab")
+}
+
+/// Listening means LISTEN for streams; an unconnected UDP socket is waiting for datagrams.
+pub fn is_listening(s: bl.Socket) -> bool {
+    s.state == "LISTEN" || (s.proto.starts_with("udp") && s.state == "UNCONN")
+}
+
+pub fn visible(s: bl.Socket, v: View) -> bool {
+    if v.listening && !is_listening(s) { return false }
+    if !v.listening && !v.all && v.state.is_empty() && is_listening(s) { return false }
+    if !v.state.is_empty() && !state_matches(s.state, v.state) { return false }
+    if v.filter.is_empty() { return true }
+    let text = "${s.proto} ${s.state} ${s.local} ${s.remote} ${s.process} ${s.pid}"
+    bl.lower(text).contains(bl.lower(v.filter))
+}
+
+/// Indices of the visible sockets in sort order.
+pub fn order(list: Vec<bl.Socket>, v: View) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..list.len() {
+        if visible(list[i], v) { idx.push(i) }
+    }
+    idx.sort_by { a, b =>
+        let c = match v.sort {
+            "state" => list[a].state.cmp(list[b].state),
+            "recv-q" => list[b].recv_q.cmp(list[a].recv_q),
+            "send-q" => list[b].send_q.cmp(list[a].send_q),
+            "local" => list[a].local.cmp(list[b].local),
+            "remote" => list[a].remote.cmp(list[b].remote),
+            "pid" => list[a].pid.cmp(list[b].pid),
+            "process" => list[a].process.cmp(list[b].process),
+            _ => list[a].proto.cmp(list[b].proto),
+        }
+        if !v.reverse { c } else if c is .Less { .Greater } else if c is .Greater { .Less } else { .Equal }
+    }
+    idx
+}
+
+pub fn row(s: bl.Socket, processes: bool) -> str {
+    let owner = if processes && s.pid > 0 { "  ${s.process}/${s.pid}" } else { "" }
+    "${bl.pad(s.proto, 5)} ${bl.pad(s.state, 11)} ${bl.rpad("${s.recv_q}", 6)} ${bl.rpad("${s.send_q}", 6)}  ${bl.pad(s.local, 28)} ${bl.pad(s.remote, 28)}$owner"
+}
+
+fn head(processes: bool) -> str {
+    let owner = if processes { "  Process" } else { "" }
+    "${bl.pad("Proto", 5)} ${bl.pad("State", 11)} Recv-Q Send-Q  ${bl.pad("Local", 28)} ${bl.pad("Remote", 28)}$owner"
+}
+
+pub fn json(list: Vec<bl.Socket>, idx: Vec<u64>) -> str {
+    let items: Vec<str> = []
+    for i in idx {
+        items.push("  {\"proto\":${bl.json_str(list[i].proto)},\"state\":${bl.json_str(list[i].state)},\"recv_q\":${list[i].recv_q},\"send_q\":${list[i].send_q},\"local\":${bl.json_str(list[i].local)},\"remote\":${bl.json_str(list[i].remote)},\"pid\":${list[i].pid},\"process\":${bl.json_str(list[i].process)}}")
+    }
+    "[\n${std.text.join(items, ",\n")}\n]\n"
+}
+
+pub fn summary(list: Vec<bl.Socket>) -> str {
+    let out = "Total: ${list.len()}\n"
+    for proto in ["tcp", "tcp6", "udp", "udp6", "unix"] {
+        let total: u64 = 0
+        let listen: u64 = 0
+        let estab: u64 = 0
+        for s in list {
+            if s.proto != proto { continue }
+            total += 1
+            if is_listening(s) { listen += 1 }
+            if s.state == "ESTAB" { estab += 1 }
+        }
+        out.push("${bl.pad(proto, 5)} ${bl.rpad("$total", 6)}  listen $listen  estab $estab\n")
+    }
+    out
+}
+
+fn view_of(a: Args) -> View {
+    let none = !a.tcp && !a.udp && !a.unix
+    View {
+        tcp: a.tcp || none,
+        udp: a.udp || none,
+        unix: a.unix || none,
+        listening: a.listening,
+        all: a.all,
+        state: a.state.clone(),
+        sort: a.sort.clone(),
+        reverse: a.reverse,
+        filter: a.filter.clone(),
+    }
+}
+
+fn load(v: View, processes: bool) -> Vec<bl.Socket> needs { std.sys.Fs } {
+    let list = bl.sockets(v.tcp, v.udp, v.unix)
+    if processes { bl.attribute(mut list) }
+    list
+}
+
+fn interactive(a: Args) needs { std.sys.Fs, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let term = bl.term_open()?
+    let v = view_of(a)
+    v.all = !v.listening
+    let delay = std.num.clamp(a.delay, 100, 60000)
+    let list = load(v, true)
+    let cursor = bl.Cursor {}
+    let typing = false
+    loop (run: bool = true) {
+        if !run { break }
+        let idx = order(list, v)
+        let rows: Vec<str> = []
+        for i in idx { rows.push(row(list[i], true)) }
+        let size = bl.term_size(term)
+        let page = bl.page_rows(size.1, 2)
+        bl.navigate(mut cursor, .Tick, idx.len(), page)
+        let title = "blsock  ${idx.len()} sockets  tcp=${v.tcp} udp=${v.udp} unix=${v.unix} listen-only=${v.listening} sort=${v.sort}"
+        let foot = if typing { "filter: ${v.filter}" } else { "q quit  t/u/x families  l listening  s sort  r reverse  / filter" }
+        bl.term_draw(term, [title, head(true)], rows, cursor, foot)
+        let key = bl.term_key(mut term, delay)
+        if key == .Tick {
+            list = load(v, true)
+            continue(true)
+        }
+        if typing {
+            typing = bl.edit_line(mut v.filter, key)
+            continue(true)
+        }
+        match key {
+            .Char(k) => {
+                if k == 'q' { continue(false) }
+                if k == 't' { v.tcp = !v.tcp }
+                if k == 'u' { v.udp = !v.udp }
+                if k == 'x' { v.unix = !v.unix }
+                if k == 'l' {
+                    v.listening = !v.listening
+                    v.all = !v.listening
+                }
+                if k == 'r' { v.reverse = !v.reverse }
+                if k == 's' {
+                    v.sort = match v.sort {
+                        "proto" => "state",
+                        "state" => "local",
+                        "local" => "remote",
+                        "remote" => "process",
+                        _ => "proto",
+                    }
+                }
+                if k == '/' { typing = true }
+                if k == 't' || k == 'u' || k == 'x' { list = load(v, true) }
+            }
+            _ => ()
+        }
+        bl.navigate(mut cursor, key, idx.len(), page)
+        continue(true)
+    }
+    bl.term_close(move term)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Process } {
+    try {
+        let a = cli.parse<Args>(std.os.args())?
+        if a.tui {
+            interactive(a)?
+        } else {
+            let v = view_of(a)
+            if a.summary {
+                bl.out(summary(load(v, false)))
+            } else {
+                let list = load(v, a.processes)
+                let idx = order(list, v)
+                if a.json {
+                    bl.out(json(list, idx))
+                } else {
+                    let color = bl.color_on(a.no_color)
+                    let out = "${bl.paint(color, "1", head(a.processes))}\n"
+                    for i in idx { out.push("${row(list[i], a.processes)}\n") }
+                    bl.out(out)
+                }
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blsock: terminal error: $kind")
+            1
+        }
+        u => cli.report(u),
+    }
+}
+
+test "filters and sorting" {
+    let list: Vec<bl.Socket> = [
+        bl.Socket { proto: "tcp", state: "LISTEN", local: "0.0.0.0:22", remote: "0.0.0.0:*", recv_q: 0, send_q: 0, inode: 1 },
+        bl.Socket { proto: "tcp", state: "ESTAB", local: "1.1.1.1:5", remote: "2.2.2.2:443", recv_q: 7, send_q: 0, inode: 2 },
+        bl.Socket { proto: "udp", state: "UNCONN", local: "0.0.0.0:53", remote: "0.0.0.0:*", recv_q: 0, send_q: 0, inode: 3 },
+    ]
+    let base = View { tcp: true, udp: true, unix: true, listening: false, all: false, state: "", sort: "proto", reverse: false, filter: "" }
+    assert order(list, base).len() == 1
+    base.listening = true
+    assert order(list, base).len() == 2
+    base.listening = false
+    base.all = true
+    base.sort = "recv-q"
+    assert order(list, base)[0] == 1
+    base.filter = "443"
+    assert order(list, base).len() == 1
+    base.filter = ""
+    base.state = "established"
+    assert order(list, base).len() == 1
+}

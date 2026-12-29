@@ -1,0 +1,529 @@
+/// `bldu`: parallel disk usage analyzer.
+namespace bldu
+
+/// Disk usage analyzer.
+@derive(cli.Command)
+@cli.Command(name: "bldu", version: "0.1.0")
+pub struct Args {
+    @cli.Command(positional: true, help: "Directory to analyze")
+    path: Vec<str>,
+    @cli.Command(short: "n", help: "Plain listing, no TUI (the default when piped)")
+    non_interactive: bool = false,
+    @cli.Command(short: "s", help: "Show only the total")
+    summarize: bool = false,
+    @cli.Command(short: "t", help: "Show the N largest files")
+    top: u64 = 0,
+    @cli.Command(help: "Show a tree this many levels deep")
+    depth: u64 = 0,
+    @cli.Command(short: "a", help: "Apparent size instead of disk usage")
+    show_apparent_size: bool = false,
+    @cli.Command(short: "C", help: "Show item counts")
+    show_item_count: bool = false,
+    @cli.Command(short: "d", help: "Show mounted disks")
+    show_disks: bool = false,
+    @cli.Command(short: "o", help: "Export as ncdu JSON (- for stdout)")
+    output_file: str = "",
+    @cli.Command(short: "i", help: "Absolute directories to skip, comma separated")
+    ignore_dirs: str = "/proc,/dev,/sys,/run",
+    @cli.Command(short: "I", long: "ignore-dirs-pattern", help: "Skip paths matching this regex")
+    ignore_pattern: str = "",
+    @cli.Command(short: "H", help: "Skip hidden entries")
+    no_hidden: bool = false,
+    @cli.Command(short: "x", help: "Do not cross filesystem boundaries")
+    no_cross: bool = false,
+    @cli.Command(short: "c", help: "No colors")
+    no_color: bool = false,
+    @cli.Command(help: "Scan on one thread")
+    sequential: bool = false,
+    @cli.Command(help: "Disable deletion in the TUI")
+    no_delete: bool = false,
+}
+
+/// One file or directory. Totals are filled by `aggregate`.
+pub struct Node {
+    pub name: str
+    pub parent: u64
+    pub size: u64
+    pub disk: u64
+    /// The entry's own sizes, before children are added.
+    pub own_size: u64 = 0
+    pub own_disk: u64 = 0
+    pub items: u64 = 0
+    pub is_dir: bool
+    pub ino: u64 = 0
+    pub failed: bool = false
+}
+
+/// What a scan skips.
+pub struct Skip {
+    pub dirs: Vec<str>
+    pub hidden: bool
+    pub dev: u64
+}
+
+pub struct Pending {
+    pub path: str
+    pub node: u64
+}
+
+/// Directories of one tree level handed to one worker.
+struct Job {
+    dirs: Vec<Pending>
+    skip_dirs: Vec<str>
+    skip_hidden: bool
+    dev: u64
+    pattern: str
+}
+
+const NO_PARENT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+fn child_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// Lists one directory into `nodes` under `parent`, queueing sub-directories by their index in
+/// `nodes`. Answers whether the directory could be read.
+fn read_dir(
+    path: str, parent: u64, skip: Skip, matcher: Option<regex.Matcher>,
+    mut nodes: Vec<Node>, mut pending: Vec<Pending>,
+) -> bool needs { std.os.Libc } {
+    try {
+        let dir = std.os.DirFd.open_dir_nofollow(path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let entries = dir.list_dir()?
+        for e in entries {
+            if e.name == "." || e.name == ".." { continue }
+            if skip.hidden && e.name.starts_with(".") { continue }
+            let full = child_path(path, e.name)
+            if matcher is .Some(m) && m.find_bytes_at(full, 0) is .Some(_) { continue }
+            let st = (try dir.fstatat_bytes(e.name, std.os.AT_SYMLINK_NOFOLLOW)).ok()
+            let .Some(info) = st else {
+                nodes.push(Node { name: e.name.clone(), parent, size: 0, disk: 0, is_dir: false, failed: true })
+                continue
+            }
+            let is_dir = std.sys.stat_mode(info) & 0o170000 == 0o040000
+            let ino = if !is_dir && std.sys.stat_nlink(info) > 1 { std.sys.stat_ino(info) } else { 0 }
+            let at = nodes.len()
+            nodes.push(Node {
+                name: e.name.clone(),
+                parent,
+                size: std.sys.stat_size(info).to_u64(),
+                disk: std.sys.stat_blocks(info).to_u64() * 512,
+                is_dir,
+                ino,
+            })
+            if is_dir && !skip.dirs.contains(full) && (skip.dev == 0 || std.sys.stat_dev(info) == skip.dev) {
+                pending.push(Pending { path: full, node: at })
+            }
+        }
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+fn compile(pattern: str) -> Option<regex.Matcher> {
+    if pattern.is_empty() { return .None }
+    try {
+        .Some(regex.Matcher.compile(pattern, regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+/// What one worker found: new nodes under their real parents, the next level's directories
+/// (indexed within `nodes`) and the parents that could not be read.
+pub struct Part {
+    pub nodes: Vec<Node>
+    pub pending: Vec<Pending>
+    pub failed: Vec<u64>
+}
+
+fn scan_job(job: Job) -> Part needs { std.os.Libc } {
+    let skip = Skip { dirs: job.skip_dirs.clone(), hidden: job.skip_hidden, dev: job.dev }
+    let matcher = compile(job.pattern)
+    let part = Part { nodes: [], pending: [], failed: [] }
+    for i in 0..job.dirs.len() {
+        if !read_dir(job.dirs[i].path, job.dirs[i].node, skip, matcher, mut part.nodes, mut part.pending) {
+            part.failed.push(job.dirs[i].node)
+        }
+    }
+    part
+}
+
+/// Scans `root` one tree level at a time, spreading each level's directories over every thread.
+pub fn scan(root: str, skip: Skip, pattern: str, parallel: bool) -> Vec<Node> needs { std.os.Libc, std.tasks.Tasks } {
+    let nodes: Vec<Node> = []
+    let size: u64 = 0
+    let disk: u64 = 0
+    try {
+        let dir = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let st = dir.fstatat_bytes(".", 0)?
+        size = std.sys.stat_size(st).to_u64()
+        disk = std.sys.stat_blocks(st).to_u64() * 512
+    } catch {
+        std.os.Errno { .. } => (),
+    }
+    nodes.push(Node { name: root.clone(), parent: NO_PARENT, size, disk, is_dir: true })
+    let width = if parallel { std.tasks.Tasks.width() } else { 1 }
+    let level: Vec<Pending> = [Pending { path: root.clone(), node: 0 }]
+    while !level.is_empty() {
+        // Several small jobs per thread, so one huge directory does not idle the others.
+        let chunk = std.num.clamp(level.len() / (width * 8), 1, 64)
+        let jobs: Vec<Job> = []
+        let dirs: Vec<Pending> = []
+        for i in 0..level.len() {
+            dirs.push(Pending { path: level[i].path.clone(), node: level[i].node })
+            if dirs.len() == chunk || i + 1 == level.len() {
+                jobs.push(Job { dirs: std.mem.take(mut dirs), skip_dirs: skip.dirs.clone(), skip_hidden: skip.hidden, dev: skip.dev, pattern: pattern.clone() })
+            }
+        }
+        let parts: Vec<Part> = []
+        if width > 1 && jobs.len() > 1 {
+            parts = std.tasks.par_map_dynamic(jobs.view_of(), 1, { job => scan_job(job) })
+        } else {
+            for i in 0..jobs.len() { parts.push(scan_job(jobs[i])) }
+        }
+        let next: Vec<Pending> = []
+        for part in move parts {
+            let Part { nodes: found, pending, failed } = part
+            let base = nodes.len()
+            for at in failed { nodes[at].failed = true }
+            nodes.append_move(move found)
+            for d in move pending {
+                let dir = move d
+                dir.node += base
+                next.push(move dir)
+            }
+        }
+        level = next
+    }
+    nodes
+}
+
+/// Adds every child into its parent. A hard-linked file counts once in each directory that
+/// holds any of its names, as `ncdu` does. Parents always sit before their children, so one
+/// backwards pass is enough.
+pub fn aggregate(mut nodes: Vec<Node>) {
+    for n in mut nodes {
+        n.own_size = n.size
+        n.own_disk = n.disk
+    }
+    for k in 1..nodes.len() {
+        let i = nodes.len() - k
+        let parent = nodes[i].parent
+        let linked = nodes[i].ino > 0
+        let size = if linked { 0 } else { nodes[i].size }
+        let disk = if linked { 0 } else { nodes[i].disk }
+        let items = nodes[i].items + 1
+        let failed = nodes[i].failed
+        nodes[parent].size += size
+        nodes[parent].disk += disk
+        nodes[parent].items += items
+        if failed { nodes[parent].failed = true }
+    }
+    let counted: Set<(u64, u64)> = []
+    for i in 1..nodes.len() {
+        let ino = nodes[i].ino
+        if ino == 0 { continue }
+        let at = nodes[i].parent
+        while at != NO_PARENT && counted.insert((ino, at)) {
+            nodes[at].size += nodes[i].own_size
+            nodes[at].disk += nodes[i].own_disk
+            at = nodes[at].parent
+        }
+    }
+}
+
+pub fn children(nodes: Vec<Node>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.with_capacity(nodes.len())
+    for _ in 0..nodes.len() { out.push([]) }
+    for i in 1..nodes.len() { out[nodes[i].parent].push(i) }
+    out
+}
+
+fn metric(n: Node, apparent: bool) -> u64 { if apparent { n.size } else { n.disk } }
+
+/// Children ordered by `key`: `s` size, `C` item count, `n` name.
+pub fn sorted(nodes: Vec<Node>, list: Vec<u64>, key: u8, apparent: bool) -> Vec<u64> {
+    let out = list.clone()
+    out.sort_by { a, b =>
+        if key == 'n' {
+            nodes[a].name.cmp(nodes[b].name)
+        } else if key == 'C' {
+            nodes[b].items.cmp(nodes[a].items)
+        } else {
+            let x = metric(nodes[a], apparent)
+            let c = metric(nodes[b], apparent).cmp(x)
+            if c is .Equal { nodes[a].name.cmp(nodes[b].name) } else { c }
+        }
+    }
+    out
+}
+
+/// The `count` largest files, biggest first, without sorting every file.
+pub fn largest_files(nodes: Vec<Node>, count: u64, apparent: bool) -> Vec<u64> {
+    let best: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if nodes[i].is_dir { continue }
+        let value = metric(nodes[i], apparent)
+        if best.len() == count && value <= metric(nodes[best[best.len() - 1]], apparent) { continue }
+        if best.len() < count { best.push(i) } else { best[best.len() - 1] = i }
+        let at = best.len() - 1
+        while at > 0 && metric(nodes[best[at - 1]], apparent) < value {
+            best[at] = best[at - 1]
+            best[at - 1] = i
+            at -= 1
+        }
+    }
+    best
+}
+
+fn line(nodes: Vec<Node>, i: u64, apparent: bool, count: bool, color: bool) -> str {
+    let flag = if nodes[i].failed { "!" } else if nodes[i].ino > 0 { "H" } else { " " }
+    let size = bl.paint(color, "33", bl.rpad(bl.human(metric(nodes[i], apparent)), 11))
+    let name = bl.clean(nodes[i].name)
+    let shown = if nodes[i].is_dir { bl.paint(color, "34", "/$name") } else { name }
+    let items = if count { " ${bl.rpad("${nodes[i].items}", 9)}" } else { "" }
+    "$flag $size$items $shown"
+}
+
+fn full_path(nodes: Vec<Node>, i: u64) -> str {
+    let parts: Vec<str> = []
+    let at = i
+    while at != 0 {
+        parts.push(nodes[at].name.clone())
+        at = nodes[at].parent
+    }
+    let path = nodes[0].name.clone()
+    for k in 0..parts.len() { path = child_path(path, parts[parts.len() - 1 - k]) }
+    path
+}
+
+fn tree_lines(nodes: Vec<Node>, kids: Vec<Vec<u64>>, at: u64, level: u64, a: Args, color: bool, mut out: str) {
+    let name = if at == 0 { bl.clean(nodes[0].name) } else { bl.clean(nodes[at].name) }
+    let size = bl.paint(color, "33", bl.rpad(bl.human(metric(nodes[at], a.show_apparent_size)), 11))
+    out.push("$size ${std.text.repeat("  ", level)}$name\n")
+    if level >= a.depth { return }
+    for child in sorted(nodes, kids[at], 's', a.show_apparent_size) {
+        tree_lines(nodes, kids, child, level + 1, a, color, mut out)
+    }
+}
+
+/// The non-interactive report.
+pub fn report(nodes: Vec<Node>, a: Args, color: bool) -> str {
+    let out = ""
+    let apparent = a.show_apparent_size
+    if a.summarize {
+        let parts = nodes[0].name.split("/")
+        let base = if parts.is_empty() || parts[parts.len() - 1].is_empty() { nodes[0].name.clone() } else { parts[parts.len() - 1].clone() }
+        out.push("${bl.rpad(bl.human(metric(nodes[0], apparent)), 11)} $base\n")
+    } else if a.top > 0 {
+        for i in largest_files(nodes, a.top, apparent) {
+            out.push("${bl.rpad(bl.human(metric(nodes[i], apparent)), 11)} ${bl.clean(full_path(nodes, i))}\n")
+        }
+    } else if a.depth > 0 {
+        tree_lines(nodes, children(nodes), 0, 0, a, color, mut out)
+    } else {
+        let kids = children(nodes)
+        for i in sorted(nodes, kids[0], 's', apparent) {
+            out.push("${line(nodes, i, apparent, a.show_item_count, color)}\n")
+        }
+    }
+    out
+}
+
+fn export_node(nodes: Vec<Node>, kids: Vec<Vec<u64>>, at: u64, mut out: std.bytes.Bytes) {
+    let info = "{\"name\":${bl.json_str(nodes[at].name)},\"asize\":${nodes[at].own_size},\"dsize\":${nodes[at].own_disk}}"
+    if !nodes[at].is_dir {
+        out.push_str(info)
+        return
+    }
+    out.push_byte('[')
+    out.push_str(info)
+    for child in kids[at] {
+        out.push_str(",\n")
+        export_node(nodes, kids, child, mut out)
+    }
+    out.push_byte(']')
+}
+
+pub fn export_json(nodes: Vec<Node>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[1,2,{\"progname\":\"bldu\",\"progver\":\"0.1.0\"},\n")
+    export_node(nodes, children(nodes), 0, mut out)
+    out.push_str("]\n")
+    out.to_str() ?? ""
+}
+
+fn disks() -> str needs { std.sys.Process } {
+    bl.capture("df", ["-h", "-x", "tmpfs", "-x", "devtmpfs", "-x", "efivarfs"])
+}
+
+fn job_of(a: Args, root: str) -> Vec<Node> needs { std.os.Libc, std.tasks.Tasks } {
+    let dirs: Vec<str> = []
+    for d in a.ignore_dirs.split(",") {
+        if !d.is_empty() && d != root { dirs.push(d.clone()) }
+    }
+    let dev: u64 = 0
+    if a.no_cross {
+        try {
+            let dir = std.os.DirFd.open_dir(root)?
+            defer std.os.DirFd.close_quiet(move dir)
+            dev = std.sys.stat_dev(dir.fstatat_bytes(".", 0)?)
+        } catch {
+            std.os.Errno { .. } => (),
+        }
+    }
+    let nodes = scan(root, Skip { dirs, hidden: a.no_hidden, dev }, a.ignore_pattern, !a.sequential)
+    aggregate(mut nodes)
+    nodes
+}
+
+fn interactive(a: Args, root: str) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let term = bl.term_open()?
+    bl.out("\x1b[HScanning...")
+    let nodes = job_of(a, root)
+    let kids = children(nodes)
+    let at: u64 = 0
+    let sort: u8 = 's'
+    let apparent = a.show_apparent_size
+    let count = a.show_item_count
+    let cursor = bl.Cursor {}
+    let confirm = false
+    let note = ""
+    loop (run: bool = true) {
+        if !run { break }
+        let list = sorted(nodes, kids[at], sort, apparent)
+        let rows: Vec<str> = []
+        for i in list { rows.push(line(nodes, i, apparent, count, false)) }
+        let head: Vec<str> = [
+            "bldu  ${bl.clean(full_path(nodes, at))}",
+            "Total ${bl.human(metric(nodes[at], apparent))}  Items ${nodes[at].items}  (${if apparent { "apparent" } else { "disk usage" }})",
+        ]
+        let size = bl.term_size(term)
+        let page = bl.page_rows(size.1, head.len())
+        bl.navigate(mut cursor, .Tick, list.len(), page)
+        let foot = if confirm { "Delete the selected entry? y/N" } else { "q quit  enter open  bksp up  a apparent  s/C/n sort  c count  d delete  r rescan  $note" }
+        bl.term_draw(term, head, rows, cursor, foot)
+        let key = bl.term_key(mut term, 3600000)
+        if key == .Tick { continue(true) }
+        if confirm {
+            confirm = false
+            if key == .Char('y') && cursor.sel < list.len() {
+                let victim = list[cursor.sel]
+                let path = full_path(nodes, victim)
+                try {
+                    if nodes[victim].is_dir { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? }
+                    note = "deleted"
+                    nodes = job_of(a, root)
+                    kids = children(nodes)
+                    at = 0
+                    cursor = bl.Cursor {}
+                } catch {
+                    std.sys.IoError { kind, .. } => note = "delete failed: $kind",
+                }
+            }
+            continue(true)
+        }
+        note = ""
+        match key {
+            .Enter => {
+                if cursor.sel < list.len() && nodes[list[cursor.sel]].is_dir {
+                    at = list[cursor.sel]
+                    cursor = bl.Cursor {}
+                }
+            }
+            .Back => {
+                if at != 0 {
+                    at = nodes[at].parent
+                    cursor = bl.Cursor {}
+                }
+            }
+            .Char(k) => {
+                if k == 'q' { continue(false) }
+                if k == 'a' { apparent = !apparent }
+                if k == 'c' { count = !count }
+                if k == 's' || k == 'C' || k == 'n' { sort = k }
+                if k == 'd' && !a.no_delete { confirm = true }
+                if k == 'r' {
+                    nodes = job_of(a, root)
+                    kids = children(nodes)
+                    at = 0
+                    cursor = bl.Cursor {}
+                }
+                if k == 'h' && at != 0 {
+                    at = nodes[at].parent
+                    cursor = bl.Cursor {}
+                }
+                if k == 'l' && cursor.sel < list.len() && nodes[list[cursor.sel]].is_dir {
+                    at = list[cursor.sel]
+                    cursor = bl.Cursor {}
+                }
+                bl.navigate(mut cursor, key, list.len(), page)
+            }
+            _ => bl.navigate(mut cursor, key, list.len(), page)
+        }
+        continue(true)
+    }
+    bl.term_close(move term)
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Process } {
+    try {
+        let a = cli.parse<Args>(std.os.args())?
+        if a.show_disks {
+            bl.out(disks())
+            return 0
+        }
+        let given = if a.path.is_empty() { "." } else { a.path[0].clone() }
+        let root = std.sys.Fs.resolve(given)?
+        if !(std.sys.Fs.stat(root)?.kind is .Dir) {
+            std.sys.Stdio.eprintln("bldu: not a directory: $given")
+            return 1
+        }
+        let plain = a.non_interactive || a.summarize || a.top > 0 || a.depth > 0 || !a.output_file.is_empty() || !std.sys.Stdio.is_tty(1)
+        provide { std.tasks.PoolTasks } {
+            if plain {
+                let nodes = job_of(a, root)
+                if a.output_file == "-" {
+                    bl.out(export_json(nodes))
+                } else if !a.output_file.is_empty() {
+                    std.sys.write_text(a.output_file, export_json(nodes))?
+                } else {
+                    bl.out(report(nodes, a, bl.color_on(a.no_color)))
+                }
+            } else {
+                interactive(a, root)?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("bldu: $path: $kind")
+            1
+        }
+        u => cli.report(u),
+    }
+}
+
+test "totals, hard links and report" {
+    let nodes: Vec<Node> = [
+        Node { name: "/r", parent: NO_PARENT, size: 10, disk: 100, is_dir: true },
+        Node { name: "d", parent: 0, size: 1, disk: 10, is_dir: true },
+        Node { name: "a", parent: 1, size: 5, disk: 8, is_dir: false, ino: 9 },
+        Node { name: "b", parent: 0, size: 5, disk: 8, is_dir: false, ino: 9 },
+        Node { name: "c", parent: 0, size: 100, disk: 1, is_dir: false },
+    ]
+    aggregate(mut nodes)
+    // The linked pair counts once at the root and once inside `d`.
+    assert nodes[0].disk == 119 && nodes[0].size == 116 && nodes[0].items == 4
+    assert nodes[1].disk == 18 && nodes[1].size == 6
+    let kids = children(nodes)
+    assert sorted(nodes, kids[0], 's', false)[0] == 1
+    assert sorted(nodes, kids[0], 's', true)[0] == 4
+    assert full_path(nodes, 2) == "/r/d/a"
+    assert largest_files(nodes, 2, true) == [4, 2]
+    assert export_json(nodes).contains("{\"name\":\"/r\",\"asize\":10,\"dsize\":100}")
+}

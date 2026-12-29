@@ -1,0 +1,10 @@
+Package {
+    name: "bldu"
+    version: "0.1.0"
+    entry: "bldu.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bl-common", caps: [.Env, .Fs, .Process, .Stdio, .Tty, .Scheduler], allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

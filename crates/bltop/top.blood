@@ -1,0 +1,372 @@
+/// `bltop`: system and process monitor.
+namespace bltop
+
+/// Interactive system and process monitor.
+@derive(cli.Command)
+@cli.Command(name: "bltop", version: "0.1.0")
+pub struct Args {
+    @cli.Command(short: "d", help: "Refresh interval in milliseconds")
+    delay: u64 = 1000,
+    @cli.Command(short: "s", help: "Sort column: cpu, mem, pid, user, time, command")
+    sort: str = "cpu",
+    @cli.Command(short: "t", help: "Start in process tree view")
+    tree: bool = false,
+    @cli.Command(short: "u", help: "Only processes of this user")
+    user: str = "",
+    @cli.Command(short: "f", help: "Only commands containing this text")
+    filter: str = "",
+    @cli.Command(help: "Print one snapshot and exit (the default when piped)")
+    once: bool = false,
+}
+
+pub struct Proc {
+    pub pid: u64
+    pub ppid: u64
+    pub user: str
+    pub state: str
+    pub ticks: u64
+    pub cpu: u64 = 0
+    pub rss: u64
+    pub command: str
+}
+
+/// Busy and total jiffies of one `/proc/stat` cpu line.
+pub struct CpuTime {
+    pub busy: u64
+    pub total: u64
+}
+
+pub struct Sample {
+    pub cpus: Vec<CpuTime>
+    pub procs: Vec<Proc>
+}
+
+pub fn parse_cpu_line(line: str) -> CpuTime {
+    let w = bl.words(line)
+    let total: u64 = 0
+    let idle: u64 = 0
+    for i in 1..w.len() {
+        // user nice system idle iowait irq softirq steal; guest time is already inside user.
+        if i > 8 { break }
+        let v = bl.num(w[i])
+        total += v
+        if i == 4 || i == 5 { idle += v }
+    }
+    CpuTime { busy: total - idle, total }
+}
+
+/// Parses `/proc/<pid>/stat`: the command name may itself hold spaces and parentheses.
+pub fn parse_stat(pid: u64, text: str) -> Option<Proc> {
+    let close: u64 = 0
+    let open: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == ')' { close = i }
+        if text.byte(i) == '(' && open == 0 { open = i }
+    }
+    if close <= open || close + 2 >= text.len() { return .None }
+    let name: view str = text[open + 1..close]
+    let tail: view str = text[close + 2..]
+    let w = bl.words(tail)
+    if w.len() < 13 { return .None }
+    .Some(Proc {
+        pid,
+        ppid: bl.num(w[1]),
+        user: "",
+        state: w[0].clone(),
+        ticks: bl.num(w[11]) + bl.num(w[12]),
+        rss: 0,
+        command: "[${bl.clean(name)}]",
+    })
+}
+
+pub fn sample(users: Map<u64, str>) -> Sample needs { std.sys.Fs } {
+    let cpus: Vec<CpuTime> = []
+    for line in bl.slurp("/proc/stat").lines() {
+        if line.starts_with("cpu") { cpus.push(parse_cpu_line(line)) }
+    }
+    let procs: Vec<Proc> = []
+    for pid in bl.pids() {
+        if parse_stat(pid, bl.slurp("/proc/$pid/stat")) is .Some(found) {
+            let p = found.clone()
+            let status = bl.slurp("/proc/$pid/status")
+            let uid = bl.first_num(bl.field(status, "Uid"))
+            p.user = users.lookup(uid) ?? "$uid"
+            p.rss = bl.first_num(bl.field(status, "VmRSS")) * 1024
+            let full = bl.cmdline(pid)
+            if !full.is_empty() { p.command = full }
+            procs.push(move p)
+        }
+    }
+    Sample { cpus, procs }
+}
+
+/// CPU use in tenths of a percent: of one core for a process, as `top` shows it.
+pub fn apply_cpu(prev: Sample, mut next: Sample) {
+    if prev.cpus.is_empty() || next.cpus.is_empty() { return }
+    let cores = if next.cpus.len() > 1 { next.cpus.len() - 1 } else { 1 }
+    let span = next.cpus[0].total.saturating_sub(prev.cpus[0].total)
+    if span == 0 { return }
+    let before: Map<u64, u64> = Map.new()
+    for p in prev.procs { before.insert(p.pid, p.ticks) }
+    for p in mut next.procs {
+        if before.lookup(p.pid) is .Some(t) { p.cpu = p.ticks.saturating_sub(t) * 1000 * cores / span }
+    }
+}
+
+pub fn busy_tenths(prev: CpuTime, next: CpuTime) -> u64 {
+    let span = next.total.saturating_sub(prev.total)
+    if span == 0 { 0 } else { next.busy.saturating_sub(prev.busy) * 1000 / span }
+}
+
+pub fn meter(label: str, tenths: u64, width: u64) -> str {
+    let filled = std.num.min(tenths, 1000) * width / 1000
+    "${bl.pad(label, 5)}[${std.text.repeat("|", filled)}${std.text.repeat(" ", width - filled)}] ${bl.rpad(bl.tenths(tenths), 5)}%"
+}
+
+pub fn header(prev: Sample, next: Sample) -> Vec<str> needs { std.sys.Fs } {
+    let head: Vec<str> = []
+    if !prev.cpus.is_empty() && !next.cpus.is_empty() {
+        head.push(meter("CPU", busy_tenths(prev.cpus[0], next.cpus[0]), 30))
+        let line = ""
+        for i in 1..std.num.min(next.cpus.len(), prev.cpus.len()) {
+            line.push(bl.pad("${i - 1}:${bl.tenths(busy_tenths(prev.cpus[i], next.cpus[i]))}%", 11))
+            if i % 8 == 0 {
+                head.push(line.clone())
+                line = ""
+            }
+        }
+        if !line.is_empty() { head.push(move line) }
+    }
+    let mem = bl.slurp("/proc/meminfo")
+    let total = bl.first_num(bl.field(mem, "MemTotal")) * 1024
+    let used = total.saturating_sub(bl.first_num(bl.field(mem, "MemAvailable")) * 1024)
+    let swap = bl.first_num(bl.field(mem, "SwapTotal")) * 1024
+    let swapped = swap.saturating_sub(bl.first_num(bl.field(mem, "SwapFree")) * 1024)
+    head.push("Mem  ${bl.human(used)} / ${bl.human(total)}    Swap ${bl.human(swapped)} / ${bl.human(swap)}")
+    let load = bl.words(bl.slurp("/proc/loadavg"))
+    let up = bl.words(bl.slurp("/proc/uptime"))
+    if load.len() > 2 && !up.is_empty() {
+        let secs = bl.num(up[0].split(".")[0])
+        head.push("Load ${load[0]} ${load[1]} ${load[2]}    Up ${bl.duration(secs)}    Tasks ${next.procs.len()}")
+    }
+    head
+}
+
+fn keep(p: Proc, user: str, filter: str) -> bool {
+    (user.is_empty() || p.user == user) && (filter.is_empty() || bl.lower(p.command).contains(bl.lower(filter)))
+}
+
+/// Indices of the shown processes: sorted, or in parent/child order for the tree.
+pub fn order(procs: Vec<Proc>, sort: str, reverse: bool, user: str, filter: str, tree: bool) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..procs.len() {
+        if keep(procs[i], user, filter) { idx.push(i) }
+    }
+    idx.sort_by { a, b =>
+        let c = match sort {
+            "mem" => procs[b].rss.cmp(procs[a].rss),
+            "pid" => procs[a].pid.cmp(procs[b].pid),
+            "user" => procs[a].user.cmp(procs[b].user),
+            "time" => procs[b].ticks.cmp(procs[a].ticks),
+            "command" => procs[a].command.cmp(procs[b].command),
+            _ => procs[b].cpu.cmp(procs[a].cpu),
+        }
+        if reverse { b_first(c) } else { c }
+    }
+    if !tree { return idx }
+    let shown: Map<u64, u64> = Map.new()
+    for i in idx { shown.insert(procs[i].pid, i) }
+    let kids: Map<u64, Vec<u64>> = Map.new()
+    let roots: Vec<u64> = []
+    for i in idx {
+        let parent = procs[i].ppid
+        if shown.contains(parent) {
+            let list = kids.lookup(parent) ?? []
+            list.push(i)
+            kids.insert(parent, move list)
+        } else {
+            roots.push(i)
+        }
+    }
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = []
+    for r in 0..roots.len() { stack.push(roots[roots.len() - 1 - r]) }
+    while (try stack.pop()).ok() is .Some(i) {
+        out.push(i)
+        let list = kids.lookup(procs[i].pid) ?? []
+        for k in 0..list.len() { stack.push(list[list.len() - 1 - k]) }
+    }
+    out
+}
+
+fn b_first(c: std.Ordering) -> std.Ordering {
+    match c {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+fn depth_of(procs: Vec<Proc>, by_pid: Map<u64, u64>, i: u64) -> u64 {
+    let d: u64 = 0
+    let at = procs[i].ppid
+    while by_pid.lookup(at) is .Some(j) {
+        if d >= 32 { break }
+        d += 1
+        at = procs[j].ppid
+    }
+    d
+}
+
+pub fn rows(procs: Vec<Proc>, idx: Vec<u64>, tree: bool) -> Vec<str> {
+    let by_pid: Map<u64, u64> = Map.new()
+    for i in idx { by_pid.insert(procs[i].pid, i) }
+    let out: Vec<str> = []
+    for i in idx {
+        let indent = if tree { std.text.repeat("  ", depth_of(procs, by_pid, i)) } else { "" }
+        let secs = procs[i].ticks / 100
+        let time = "${secs / 60}:${secs % 60 / 10}${secs % 10}"
+        out.push("${bl.rpad("${procs[i].pid}", 8)} ${bl.pad(bl.clip(procs[i].user, 10), 10)} ${procs[i].state} ${bl.rpad(bl.tenths(procs[i].cpu), 6)} ${bl.rpad(bl.human(procs[i].rss), 10)} ${bl.rpad(time, 8)}  $indent${procs[i].command}")
+    }
+    out
+}
+
+fn column_head() -> str {
+    "     PID USER       S   CPU%        MEM     TIME  COMMAND"
+}
+
+fn next_sort(s: str) -> str {
+    match s {
+        "cpu" => "mem",
+        "mem" => "pid",
+        "pid" => "user",
+        "user" => "time",
+        "time" => "command",
+        _ => "cpu",
+    }
+}
+
+fn once(a: Args) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let users = bl.users()
+    let prev = sample(users)
+    std.sys.Clock.sleep(std.time.millis(500))
+    let next = sample(users)
+    apply_cpu(prev, mut next)
+    let text = ""
+    for line in header(prev, next) { text.push("$line\n") }
+    text.push("${column_head()}\n")
+    let idx = order(next.procs, a.sort, false, a.user, a.filter, a.tree)
+    for line in rows(next.procs, idx, a.tree) { text.push("$line\n") }
+    bl.out(text)
+}
+
+fn interactive(a: Args) needs { std.sys.Fs, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let term = bl.term_open()?
+    let users = bl.users()
+    let prev = sample(users)
+    std.sys.Clock.sleep(std.time.millis(200))
+    let next = sample(users)
+    apply_cpu(prev, mut next)
+    let sort = a.sort.clone()
+    let filter = a.filter.clone()
+    let tree = a.tree
+    let reverse = false
+    let typing = false
+    let kill_pid: u64 = 0
+    let note = ""
+    let cursor = bl.Cursor {}
+    let stale: u64 = 0
+    let delay = std.num.clamp(a.delay, 100, 60000)
+    loop (run: bool = true) {
+        if !run { break }
+        let head = header(prev, next)
+        head.push(column_head())
+        let idx = order(next.procs, sort, reverse, a.user, filter, tree)
+        let size = bl.term_size(term)
+        let page = bl.page_rows(size.1, head.len())
+        bl.navigate(mut cursor, .Tick, idx.len(), page)
+        let foot = if typing {
+            "filter: $filter"
+        } else if kill_pid > 0 {
+            "signal $kill_pid: t=SIGTERM k=SIGKILL, any other key cancels"
+        } else {
+            "q quit  s sort($sort)  r reverse  t tree  / filter  x kill  $note"
+        }
+        bl.term_draw(term, head, rows(next.procs, idx, tree), cursor, foot)
+        let started = std.sys.Clock.now()
+        let key = bl.term_key(mut term, delay - std.num.min(stale, delay - 1))
+        stale += (std.sys.Clock.now().saturating_sub(started)) / 1_000_000
+        if key == .Tick || stale >= delay {
+            stale = 0
+            std.mem.swap(mut prev, mut next)
+            next = sample(users)
+            apply_cpu(prev, mut next)
+        }
+        if key == .Tick { continue(true) }
+        if typing {
+            typing = bl.edit_line(mut filter, key)
+            continue(true)
+        }
+        if kill_pid > 0 {
+            let sig: i32 = if key == .Char('t') { 15 } else if key == .Char('k') { 9 } else { 0 }
+            if sig > 0 {
+                try {
+                    std.sys.Process.kill(kill_pid, sig)?
+                    note = "sent signal $sig to $kill_pid"
+                } catch {
+                    std.os.Errno { .. } => note = "cannot signal $kill_pid",
+                }
+            }
+            kill_pid = 0
+            continue(true)
+        }
+        match key {
+            .Char(k) => {
+                if k == 's' { sort = next_sort(sort) }
+                if k == 'r' { reverse = !reverse }
+                if k == 't' { tree = !tree }
+                if k == '/' { typing = true }
+                if k == 'x' && cursor.sel < idx.len() { kill_pid = next.procs[idx[cursor.sel]].pid }
+                if k == 'q' { continue(false) }
+            }
+            _ => ()
+        }
+        bl.navigate(mut cursor, key, idx.len(), page)
+        continue(true)
+    }
+    bl.term_close(move term)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    try {
+        let a = cli.parse<Args>(std.os.args())?
+        if a.once || !std.sys.Stdio.is_tty(1) { once(a) } else { interactive(a)? }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bltop: terminal error: $kind")
+            1
+        }
+        u => cli.report(u),
+    }
+}
+
+test "parses a stat line with spaces in the name" {
+    let p = parse_stat(7, "7 (my (odd) name) S 1 7 7 0 -1 4194304 0 0 0 0 250 50 0 0 20 0 1 0 100 0 0")
+    assert p is .Some(q) && q.command == "[my (odd) name]" && q.ppid == 1 && q.ticks == 300
+}
+
+test "cpu share and ordering" {
+    let prev = Sample { cpus: [CpuTime { busy: 0, total: 0 }, CpuTime { busy: 0, total: 0 }], procs: [] }
+    let c = parse_cpu_line("cpu  10 0 10 70 10 0 0 0 5 0")
+    assert c.total == 100 && c.busy == 20
+    assert busy_tenths(prev.cpus[0], c) == 200
+    let procs: Vec<Proc> = [
+        Proc { pid: 1, ppid: 0, user: "root", state: "S", ticks: 1, rss: 10, command: "init" },
+        Proc { pid: 2, ppid: 1, user: "me", state: "R", ticks: 9, rss: 99, command: "shell" },
+    ]
+    assert order(procs, "mem", false, "", "", false)[0] == 1
+    assert order(procs, "mem", false, "", "", true)[0] == 0
+    assert order(procs, "pid", false, "me", "", false).len() == 1
+    assert order(procs, "pid", false, "", "INIT", false).len() == 1
+}

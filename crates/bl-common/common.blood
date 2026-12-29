@@ -1,0 +1,204 @@
+/// Shared formatting, text and terminal helpers for every bloodtools program.
+namespace bl
+
+/// `1536` -> `1.5 KiB`.
+pub fn human(n: u64) -> str {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+    let div: u64 = 1
+    let i: u64 = 0
+    while n / div >= 1024 && i < 5 {
+        div *= 1024
+        i += 1
+    }
+    if i == 0 { return "$n B" }
+    // Rounded to one decimal, without the overflow of `n * 10` on huge values.
+    let tenths = n / div * 10 + (n % div * 10 + div / 2) / div
+    let unit = units[i]
+    "${tenths / 10}.${tenths % 10} $unit"
+}
+
+/// Seconds -> `2d 3h 4m`.
+pub fn duration(secs: u64) -> str {
+    let d = secs / 86400
+    let h = secs % 86400 / 3600
+    let m = secs % 3600 / 60
+    if d > 0 { "${d}d ${h}h ${m}m" } else if h > 0 { "${h}h ${m}m" } else { "${m}m ${secs % 60}s" }
+}
+
+/// Tenths -> `12.3`.
+pub fn tenths(n: u64) -> str { "${n / 10}.${n % 10}" }
+
+/// Left-aligned column of at least `width` cells.
+pub fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = cells(s)
+    if n < width { out.push(std.text.repeat(" ", width - n)) }
+    out
+}
+
+/// Right-aligned column of at least `width` cells.
+pub fn rpad(s: str, width: u64) -> str {
+    let n = cells(s)
+    if n >= width { return s.clone() }
+    let out = std.text.repeat(" ", width - n)
+    out.push(s)
+    out
+}
+
+/// Scalar count, the width used for alignment.
+pub fn cells(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// First `width` scalars of `s`.
+pub fn clip(s: str, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b & 0xC0 != 0x80 {
+            if n == width { break }
+            n += 1
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+/// Replaces control bytes, so file names and process titles cannot drive the terminal.
+pub fn clean(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\t' { out.push_byte(' ') } else if b < 32 || b == 127 { out.push_byte('?') } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// ANSI colour wrapper; `code` is an SGR number such as `"31"`.
+pub fn paint(on: bool, code: str, s: str) -> str {
+    if on { "\x1b[${code}m$s\x1b[0m" } else { s.clone() }
+}
+
+/// Colour is on only for a terminal without `--no-color` or `NO_COLOR`.
+pub fn color_on(no_color: bool) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    !no_color && std.sys.Env.var("NO_COLOR") is .None && std.sys.Stdio.is_tty(1)
+}
+
+/// JSON string literal, quotes included.
+pub fn json_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            let hex = "0123456789abcdef"
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// Writes `s` to stdout. A closed pipe (`| head`) ends the program quietly.
+pub fn out(s: str) needs { std.sys.Stdio, std.sys.Process } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Process.exit(0),
+    }
+}
+
+/// Text of a file, or empty when it is missing, unreadable or not UTF-8.
+pub fn slurp(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+/// Decimal value of `s`, or zero.
+pub fn num(s: str) -> u64 {
+    std.num.parse_u64(s.trim()) ?? 0
+}
+
+/// Whitespace-separated words.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == 0 {
+            if !cur.is_empty() {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.is_empty() { out.push(cur.to_str() ?? "") }
+    out
+}
+
+/// ASCII lower-case copy.
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// What a finished program left behind.
+pub struct Ran {
+    pub ok: bool
+    pub out: str
+    pub err: str
+}
+
+/// Runs a program to completion, keeping its output whatever the exit status.
+pub fn exec(program: str, args: [str]) -> Ran needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        Ran { ok: res.status is .Code(0), out: res.stdout.clone(), err: res.stderr.clone() }
+    } catch {
+        std.sys.IoError { kind, .. } => Ran { ok: false, out: "", err: "$program: $kind" },
+    }
+}
+
+/// Runs a program and returns its stdout, or empty when it cannot run or exits non-zero.
+pub fn capture(program: str, args: [str]) -> str needs { std.sys.Process } {
+    let ran = exec(program, args)
+    if ran.ok { ran.out.clone() } else { "" }
+}
+
+test "formats sizes and durations" {
+    assert human(0) == "0 B"
+    assert human(1536) == "1.5 KiB"
+    assert human(1996) == "1.9 KiB" && human(2047) == "2.0 KiB"
+    assert human(1048576) == "1.0 MiB"
+    assert duration(90061) == "1d 1h 1m"
+    assert tenths(123) == "12.3"
+}
+
+test "cleans, clips and escapes text" {
+    assert clean("a\x1b[2J") == "a?[2J"
+    assert clip("çğş", 2) == "çğ"
+    assert pad("ab", 4) == "ab  " && rpad("ab", 4) == "  ab"
+    assert json_str("a\"b\n") == "\"a\\\"b\\n\""
+    assert words("  a \t b\n").len() == 2
+}

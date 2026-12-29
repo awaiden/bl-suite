@@ -1,0 +1,263 @@
+/// `blnet`: bandwidth per interface, process and connection.
+namespace blnet
+
+// shortcut: per-process rates come from `ss -ti` byte counters, so they cover TCP only;
+// capture with AF_PACKET when UDP/QUIC attribution is needed.
+
+/// Network bandwidth monitor.
+@derive(cli.Command)
+@cli.Command(name: "blnet", version: "0.1.0")
+pub struct Args {
+    @cli.Command(short: "i", help: "Interface to monitor (default: all)")
+    interface: str = "",
+    @cli.Command(short: "d", help: "Refresh interval in milliseconds")
+    delay: u64 = 1000,
+    @cli.Command(short: "r", help: "Plain text output")
+    raw: bool = false,
+    @cli.Command(help: "One JSON object per snapshot")
+    json: bool = false,
+    @cli.Command(short: "c", help: "Stop after N refreshes")
+    count: u64 = 0,
+    @cli.Command(short: "t", help: "Show totals instead of rates")
+    total: bool = false,
+}
+
+pub struct Iface {
+    pub name: str
+    pub rx: u64
+    pub tx: u64
+}
+
+/// Byte counters of one TCP connection.
+pub struct Conn {
+    pub local: str
+    pub remote: str
+    pub process: str
+    pub rx: u64
+    pub tx: u64
+}
+
+pub struct Sample {
+    pub ifaces: Vec<Iface>
+    pub conns: Vec<Conn>
+}
+
+/// Parses `/proc/net/dev`.
+pub fn parse_dev(text: str) -> Vec<Iface> {
+    let out: Vec<Iface> = []
+    for line in text.lines() {
+        let parts = line.split(":")
+        if parts.len() != 2 { continue }
+        let w = bl.words(parts[1])
+        if w.len() < 9 { continue }
+        out.push(Iface { name: parts[0].trim().clone(), rx: bl.num(w[0]), tx: bl.num(w[8]) })
+    }
+    out
+}
+
+fn counter(word: str, key: str) -> Option<u64> {
+    if !word.starts_with(key) { return .None }
+    let rest: view str = word[key.len()..]
+    .Some(bl.num(rest.to_owned()))
+}
+
+/// `users:(("curl",pid=42,fd=5))` -> `curl/42`.
+pub fn owner(word: str) -> str {
+    let quoted = word.split("\"")
+    let pids = word.split("pid=")
+    if quoted.len() < 2 || pids.len() < 2 { return "" }
+    let pid = pids[1].split(",")[0].clone()
+    "${bl.clean(quoted[1])}/$pid"
+}
+
+/// Parses `ss -tinpH`: an address line followed by an indented line of counters.
+pub fn parse_ss(text: str) -> Vec<Conn> {
+    let out: Vec<Conn> = []
+    for line in text.lines() {
+        let w = bl.words(line)
+        if w.is_empty() { continue }
+        let detail = line.starts_with(" ") || line.starts_with("\t")
+        if !detail {
+            if w.len() < 5 { continue }
+            let process = if w.len() > 5 { owner(w[5]) } else { "" }
+            out.push(Conn { local: w[3].clone(), remote: w[4].clone(), process, rx: 0, tx: 0 })
+        } else if !out.is_empty() {
+            let last = out.len() - 1
+            for word in w {
+                if counter(word, "bytes_received:") is .Some(n) { out[last].rx = n }
+                if counter(word, "bytes_sent:") is .Some(n) { out[last].tx = n }
+            }
+        }
+    }
+    out
+}
+
+fn sample(interface: str) -> Sample needs { std.sys.Fs, std.sys.Process } {
+    let ifaces: Vec<Iface> = []
+    for i in parse_dev(bl.slurp("/proc/net/dev")) {
+        if interface.is_empty() || i.name == interface { ifaces.push(Iface { name: i.name.clone(), rx: i.rx, tx: i.tx }) }
+    }
+    Sample { ifaces, conns: parse_ss(bl.capture("ss", ["-tinpH"])) }
+}
+
+/// One table line; `rx` and `tx` are bytes over `ms` milliseconds, or totals when `ms` is zero.
+pub struct Flow {
+    pub name: str
+    pub rx: u64
+    pub tx: u64
+}
+
+fn rate(now: u64, before: u64, ms: u64) -> u64 {
+    if ms == 0 { now } else { now.saturating_sub(before) * 1000 / ms }
+}
+
+pub fn iface_flows(prev: Sample, next: Sample, ms: u64) -> Vec<Flow> {
+    let out: Vec<Flow> = []
+    for i in next.ifaces {
+        let rx0: u64 = i.rx
+        let tx0: u64 = i.tx
+        for p in prev.ifaces {
+            if p.name == i.name {
+                rx0 = p.rx
+                tx0 = p.tx
+            }
+        }
+        out.push(Flow { name: i.name.clone(), rx: rate(i.rx, rx0, ms), tx: rate(i.tx, tx0, ms) })
+    }
+    out
+}
+
+/// Connection flows, then the same bytes summed per process. Both busiest first.
+pub fn conn_flows(prev: Sample, next: Sample, ms: u64) -> (Vec<Flow>, Vec<Flow>) {
+    let before: Map<str, (u64, u64)> = Map.new()
+    for c in prev.conns { before.insert("${c.local}>${c.remote}", (c.rx, c.tx)) }
+    let conns: Vec<Flow> = []
+    let by_process: Map<str, (u64, u64)> = Map.new()
+    for c in next.conns {
+        // A connection first seen now has no earlier reading, so it has no rate yet.
+        let old = before.lookup("${c.local}>${c.remote}") ?? (c.rx, c.tx)
+        let rx = rate(c.rx, old.0, ms)
+        let tx = rate(c.tx, old.1, ms)
+        let who = if c.process.is_empty() { "?" } else { c.process.clone() }
+        conns.push(Flow { name: "${bl.pad(who, 24)} ${bl.pad(c.local, 28)} ${c.remote}", rx, tx })
+        let sum = by_process.lookup(who) ?? (0, 0)
+        by_process.insert(move who, (sum.0 + rx, sum.1 + tx))
+    }
+    let processes: Vec<Flow> = []
+    by_process.for_each { name, sum => processes.push(Flow { name: name.clone(), rx: sum.0, tx: sum.1 }) }
+    conns.sort_by { a, b => (b.rx + b.tx).cmp(a.rx + a.tx) }
+    processes.sort_by { a, b => (b.rx + b.tx).cmp(a.rx + a.tx) }
+    (processes, conns)
+}
+
+fn section(mut rows: Vec<str>, title: str, flows: Vec<Flow>, unit: str, limit: u64) {
+    rows.push("${bl.pad(title, 52)} ${bl.rpad("Down$unit", 14)} ${bl.rpad("Up$unit", 14)}")
+    for i in 0..std.num.min(flows.len(), limit) {
+        rows.push("${bl.pad(bl.clip(flows[i].name, 52), 52)} ${bl.rpad(bl.human(flows[i].rx), 14)} ${bl.rpad(bl.human(flows[i].tx), 14)}")
+    }
+    rows.push("")
+}
+
+pub fn report(prev: Sample, next: Sample, ms: u64) -> Vec<str> {
+    let unit = if ms == 0 { "" } else { "/s" }
+    let rows: Vec<str> = []
+    let flows = conn_flows(prev, next, ms)
+    section(mut rows, "Interface", iface_flows(prev, next, ms), unit, 16)
+    section(mut rows, "Process (TCP)", flows.0, unit, 15)
+    section(mut rows, "Connection", flows.1, unit, 30)
+    rows
+}
+
+fn flows_json(flows: Vec<Flow>) -> str {
+    let items: Vec<str> = []
+    for i in 0..flows.len() {
+        items.push("{\"name\":${bl.json_str(flows[i].name)},\"rx\":${flows[i].rx},\"tx\":${flows[i].tx}}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    try {
+        let a = cli.parse<Args>(std.os.args())?
+        let delay = std.num.clamp(a.delay, 100, 60000)
+        let plain = a.raw || a.json || !std.sys.Stdio.is_tty(1)
+        let prev = sample(a.interface)
+        if !a.interface.is_empty() && prev.ifaces.is_empty() {
+            std.sys.Stdio.eprintln("blnet: no such interface: ${a.interface}")
+            return 1
+        }
+        if plain {
+            let done: u64 = 0
+            while a.count == 0 || done < a.count {
+                std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+                let next = sample(a.interface)
+                let ms = if a.total { 0 } else { delay }
+                if a.json {
+                    let flows = conn_flows(prev, next, ms)
+                    bl.out("{\"interfaces\":${flows_json(iface_flows(prev, next, ms))},\"processes\":${flows_json(flows.0)},\"connections\":${flows_json(flows.1)}}\n")
+                } else {
+                    let out = ""
+                    for line in report(prev, next, ms) { out.push("$line\n") }
+                    bl.out(out)
+                }
+                prev = next
+                done += 1
+            }
+        } else {
+            let term = bl.term_open()?
+            let total = a.total
+            let next = sample(a.interface)
+            let cursor = bl.Cursor {}
+            let ms: u64 = 1
+            let taken = std.sys.Clock.now()
+            let done: u64 = 0
+            loop (run: bool = true) {
+                if !run { break }
+                let rows = report(prev, next, if total { 0 } else { ms })
+                let size = bl.term_size(term)
+                let page = bl.page_rows(size.1, 1)
+                bl.navigate(mut cursor, .Tick, rows.len(), page)
+                bl.term_draw(term, ["blnet  ${if total { "totals" } else { "rates" }}"], rows, cursor, "q quit  t totals/rates")
+                let key = bl.term_key(mut term, delay)
+                if key == .Char('q') { continue(false) }
+                if key == .Char('t') { total = !total }
+                let elapsed = std.sys.Clock.now().saturating_sub(taken) / 1_000_000
+                if elapsed >= delay {
+                    std.mem.swap(mut prev, mut next)
+                    next = sample(a.interface)
+                    taken = std.sys.Clock.now()
+                    ms = elapsed
+                    done += 1
+                    if a.count > 0 && done >= a.count { continue(false) }
+                }
+                if key != .Tick { bl.navigate(mut cursor, key, rows.len(), page) }
+                continue(true)
+            }
+            bl.term_close(move term)
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blnet: terminal error: $kind")
+            1
+        }
+        u => cli.report(u),
+    }
+}
+
+test "parses dev and ss output" {
+    let dev = parse_dev("Inter-|   Receive\n face |bytes\n  eth0: 100 2 0 0 0 0 0 0 50 1 0 0 0 0 0 0\n")
+    assert dev.len() == 1 && dev[0].name == "eth0" && dev[0].rx == 100 && dev[0].tx == 50
+    let ss = parse_ss("ESTAB 0 0 10.0.0.1:5000 1.1.1.1:443 users:((\"curl\",pid=42,fd=5))\n\t cubic bytes_sent:300 bytes_acked:301 bytes_received:900\n")
+    assert ss.len() == 1 && ss[0].process == "curl/42" && ss[0].rx == 900 && ss[0].tx == 300
+}
+
+test "rates per process" {
+    let prev = Sample { ifaces: [], conns: [Conn { local: "a", remote: "b", process: "x/1", rx: 0, tx: 0 }] }
+    let next = Sample { ifaces: [], conns: [
+        Conn { local: "a", remote: "b", process: "x/1", rx: 2000, tx: 1000 },
+        Conn { local: "c", remote: "d", process: "x/1", rx: 9999, tx: 9999 },
+    ] }
+    let flows = conn_flows(prev, next, 2000)
+    assert flows.0.len() == 1 && flows.0[0].rx == 1000 && flows.0[0].tx == 500
+}

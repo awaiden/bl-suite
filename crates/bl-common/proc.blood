@@ -1,0 +1,86 @@
+/// `/proc` readers shared by the monitors.
+namespace bl
+
+/// Numeric process ids listed under `/proc`.
+pub fn pids() -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    try {
+        for e in std.sys.Fs.list("/proc")? {
+            if let_pid(e.name) is .Some(p) { out.push(p) }
+        }
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    out
+}
+
+fn let_pid(name: str) -> Option<u64> {
+    let n = std.num.parse_u64(name) ?? 0
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// `uid -> login name` from `/etc/passwd`.
+pub fn users() -> Map<u64, str> needs { std.sys.Fs } {
+    let m: Map<u64, str> = Map.new()
+    for line in slurp("/etc/passwd").lines() {
+        let f = line.split(":")
+        if f.len() > 2 { m.insert(num(f[2]), f[0].clone()) }
+    }
+    m
+}
+
+/// Value of a `Key:   value` line, as in `/proc/<pid>/status` or `/proc/meminfo`.
+pub fn field(text: str, key: str) -> str {
+    for line in text.lines() {
+        if line.starts_with(key) && line.len() > key.len() && line.byte(key.len()) == ':' {
+            let rest: view str = line[key.len() + 1..]
+            return rest.trim().clone()
+        }
+    }
+    ""
+}
+
+/// Leading number of a value such as `1234 kB`.
+pub fn first_num(s: str) -> u64 {
+    let w = words(s)
+    if w.is_empty() { 0 } else { num(w[0]) }
+}
+
+/// Command line with arguments joined by spaces; empty for kernel threads.
+pub fn cmdline(pid: u64) -> str needs { std.sys.Fs } {
+    let raw = slurp("/proc/$pid/cmdline")
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        out.push_byte(if b == 0 { ' ' } else { b })
+    }
+    let s = out.to_str() ?? ""
+    clean(s.trim())
+}
+
+/// Socket inode -> owning pid, for the processes this user may inspect.
+pub fn socket_owners() -> Map<u64, u64> needs { std.sys.Fs } {
+    let m: Map<u64, u64> = Map.new()
+    for pid in pids() {
+        try {
+            for e in std.sys.Fs.list("/proc/$pid/fd")? {
+                let link = std.sys.Fs.read_link("/proc/$pid/fd/${e.name}")?
+                if link.starts_with("socket:[") {
+                    let inner: view str = link[8..link.len() - 1]
+                    m.insert(num(inner), pid)
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+    }
+    m
+}
+
+test "reads keyed fields" {
+    let text = "Name:\tbash\nUid:\t1000\t1000\nVmRSS:\t  5120 kB\n"
+    assert field(text, "Name") == "bash"
+    assert first_num(field(text, "Uid")) == 1000
+    assert first_num(field(text, "VmRSS")) == 5120
+    assert field(text, "Nope") == ""
+}

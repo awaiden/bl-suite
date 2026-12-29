@@ -1,0 +1,312 @@
+/// `bllog`: log file and journald viewer.
+namespace bllog
+
+/// Log file and systemd journal viewer.
+@derive(cli.Command)
+@cli.Command(name: "bllog", version: "0.1.0")
+pub struct Args {
+    @cli.Command(positional: true, help: "Log files (default: the journal)")
+    files: Vec<str>,
+    @cli.Command(short: "j", help: "Read the systemd journal")
+    journal: bool = false,
+    @cli.Command(short: "u", help: "Journal units, comma separated")
+    unit: str = "",
+    @cli.Command(short: "f", help: "Follow new entries")
+    follow: bool = false,
+    @cli.Command(short: "n", help: "Recent entries to load (files: all, journal: 200)")
+    lines: u64 = 0,
+    @cli.Command(short: "g", help: "Keep entries matching this regex")
+    grep: str = "",
+    @cli.Command(short: "l", help: "Minimum level: trace, debug, info, warn, error")
+    level: str = "trace",
+    @cli.Command(help: "Show entries since this time (journal)")
+    since: str = "",
+    @cli.Command(help: "Show entries until this time (journal)")
+    until: str = "",
+    @cli.Command(help: "Plain output (the default when piped)")
+    cli: bool = false,
+    @cli.Command(help: "One JSON object per entry")
+    json: bool = false,
+    no_color: bool = false,
+}
+
+pub struct Entry {
+    pub time: str
+    pub level: u64
+    pub source: str
+    pub message: str
+}
+
+const LEVELS: [str; 5] = ["trace", "debug", "info", "warn", "error"]
+
+/// Rank of a level name, `.None` when unknown.
+pub fn level_rank(name: str) -> Option<u64> {
+    let n = bl.lower(name)
+    for i in 0..5u64 {
+        if LEVELS[i] == n { return .Some(i) }
+    }
+    if n == "warning" { .Some(3) } else if n == "err" { .Some(4) } else { .None }
+}
+
+/// The first level word in a text line; `info` when there is none.
+pub fn line_level(line: str) -> u64 {
+    let word = std.bytes.Bytes.new()
+    for i in 0..line.len() + 1 {
+        let b: u8 = if i < line.len() { line.byte(i) } else { 0 }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            word.push_byte(b)
+            continue
+        }
+        if !word.is_empty() {
+            let w = bl.lower(word.to_str() ?? "")
+            word.clear()
+            if w == "error" || w == "err" || w == "fatal" || w == "crit" || w == "critical" || w == "panic" { return 4 }
+            if w == "warn" || w == "warning" { return 3 }
+            if w == "info" || w == "notice" { return 2 }
+            if w == "debug" { return 1 }
+            if w == "trace" { return 0 }
+        }
+    }
+    2
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `YYYY-MM-DD HH:MM:SS` for seconds since the epoch (civil-from-days).
+pub fn format_time(secs: i64) -> str {
+    let z = secs / 86400 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let rest = secs % 86400
+    "$year-${two(month)}-${two(day)} ${two(rest / 3600)}:${two(rest % 3600 / 60)}:${two(rest % 60)}"
+}
+
+fn json_field(line: str, key: str) -> str {
+    try {
+        std.json.Cursor.new(std.bytes.of_str(line).view_of()).field(key)?.as_str()?
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+/// One `journalctl -o json` line; `offset` is the local zone in seconds.
+pub fn journal_entry(line: str, offset: i64) -> Entry {
+    let micros = bl.num(json_field(line, "__REALTIME_TIMESTAMP"))
+    let priority = json_field(line, "PRIORITY")
+    let level: u64 = if priority.is_empty() { 2 } else {
+        let p = bl.num(priority)
+        if p <= 3 { 4 } else if p == 4 { 3 } else if p <= 6 { 2 } else { 1 }
+    }
+    let source = json_field(line, "SYSLOG_IDENTIFIER")
+    let pid = json_field(line, "_PID")
+    Entry {
+        time: format_time((micros / 1_000_000).to_i64() + offset),
+        level,
+        source: if pid.is_empty() { source } else { "$source[$pid]" },
+        message: bl.clean(json_field(line, "MESSAGE")),
+    }
+}
+
+/// Where entries come from, and how far each source has been read.
+pub struct Source {
+    pub files: Vec<str>
+    pub offsets: Vec<u64>
+    pub cursor: str = ""
+    pub offset: i64 = 0
+    pub started: bool = false
+}
+
+/// Complete lines appended to `path` since `from`, and the new offset.
+fn tail_file(path: str, from: u64) -> (Vec<str>, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    // A shorter file was truncated or rotated: start over.
+    let start = if from > data.len() { 0 } else { from }
+    let end = start
+    for i in start..data.len() {
+        if data[i] == '\n' { end = i + 1 }
+    }
+    if from == 0 { end = data.len() }
+    (std.text.from_utf8_lossy(data.view_of()[start..end]).lines(), end)
+}
+
+/// New entries since the previous call; the first call loads the history.
+pub fn poll(mut src: Source, a: Args) -> Vec<Entry> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let out: Vec<Entry> = []
+    if src.files.is_empty() {
+        let args: Vec<str> = ["-o", "json", "--no-pager", "-q"]
+        if !a.unit.is_empty() {
+            for u in a.unit.split(",") {
+                args.push("-u")
+                args.push(u.clone())
+            }
+        }
+        if !src.cursor.is_empty() {
+            args.push("--after-cursor=${src.cursor}")
+        } else if !src.started {
+            args.push("-n")
+            args.push("${if a.lines > 0 { a.lines } else { 200 }}")
+            if !a.since.is_empty() { args.push("--since=${a.since}") }
+            if !a.until.is_empty() { args.push("--until=${a.until}") }
+        }
+        let ran = bl.exec("journalctl", args.view_of())
+        if !ran.ok && !src.started { std.sys.Stdio.eprintln("bllog: ${ran.err.trim()}") }
+        let lines = ran.out.lines()
+        for line in lines { out.push(journal_entry(line, src.offset)) }
+        if !lines.is_empty() { src.cursor = json_field(lines[lines.len() - 1], "__CURSOR") }
+    } else {
+        for i in 0..src.files.len() {
+            try {
+                let read = tail_file(src.files[i], src.offsets[i])?
+                src.offsets[i] = read.1
+                let skip = if !src.started && a.lines > 0 && read.0.len() > a.lines { read.0.len() - a.lines } else { 0 }
+                for k in skip..read.0.len() {
+                    out.push(Entry { time: "", level: line_level(read.0[k]), source: "", message: bl.clean(read.0[k]) })
+                }
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !src.started { std.sys.Stdio.eprintln("bllog: ${src.files[i]}: $kind") }
+                },
+            }
+        }
+    }
+    src.started = true
+    out
+}
+
+pub fn render(e: Entry, color: bool) -> str {
+    if e.time.is_empty() {
+        let code = if e.level == 4 { "31" } else if e.level == 3 { "33" } else if e.level <= 1 { "2" } else { "0" }
+        return bl.paint(color, code, e.message)
+    }
+    let code = if e.level == 4 { "31" } else if e.level == 3 { "33" } else if e.level <= 1 { "2" } else { "32" }
+    let tag = bl.paint(color, code, bl.pad(LEVELS[e.level], 5))
+    "${e.time} $tag ${e.source}: ${e.message}"
+}
+
+pub fn to_json(e: Entry) -> str {
+    "{\"time\":${bl.json_str(e.time)},\"level\":${bl.json_str(LEVELS[e.level])},\"source\":${bl.json_str(e.source)},\"message\":${bl.json_str(e.message)}}"
+}
+
+pub fn keep(e: Entry, minimum: u64, filter: Option<regex.Matcher>) -> bool {
+    if e.level < minimum { return false }
+    if filter is .Some(m) {
+        return m.find_bytes_at(e.message, 0) is .Some(_) || m.find_bytes_at(e.source, 0) is .Some(_)
+    }
+    true
+}
+
+fn interactive(a: Args, mut src: Source, minimum: u64, filter: Option<regex.Matcher>) needs { std.sys.Fs, std.sys.Process, std.sys.Tty, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let term = bl.term_open()?
+    let entries = poll(mut src, a)
+    let level = minimum
+    let follow = a.follow
+    let query = ""
+    let typing = false
+    let cursor = bl.Cursor { sel: entries.len() }
+    loop (run: bool = true) {
+        if !run { break }
+        let rows: Vec<str> = []
+        for i in 0..entries.len() {
+            if !keep(entries[i], level, filter) { continue }
+            let text = render(entries[i], false)
+            if query.is_empty() || bl.lower(text).contains(bl.lower(query)) { rows.push(move text) }
+        }
+        if follow { cursor.sel = rows.len() }
+        let size = bl.term_size(term)
+        let page = bl.page_rows(size.1, 1)
+        bl.navigate(mut cursor, .Tick, rows.len(), page)
+        let foot = if typing { "filter: $query" } else { "q quit  / filter  l level  f follow(${follow})" }
+        bl.term_draw(term, ["bllog  ${rows.len()} entries  level >= ${LEVELS[level]}"], rows, cursor, foot)
+        let key = bl.term_key(mut term, 1000)
+        if key == .Tick {
+            if a.follow || follow { entries.append_move(poll(mut src, a)) }
+            continue(true)
+        }
+        if typing {
+            typing = bl.edit_line(mut query, key)
+            continue(true)
+        }
+        if key == .Up || key == .PageUp || key == .Home || key == .Char('k') || key == .Char('g') { follow = false }
+        if key == .Char('q') { continue(false) }
+        if key == .Char('f') { follow = !follow }
+        if key == .Char('l') { level = (level + 1) % 5 }
+        if key == .Char('/') { typing = true }
+        bl.navigate(mut cursor, key, rows.len(), page)
+        continue(true)
+    }
+    bl.term_close(move term)
+}
+
+fn print(entries: Vec<Entry>, a: Args, minimum: u64, filter: Option<regex.Matcher>, color: bool) needs { std.sys.Stdio, std.sys.Process } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..entries.len() {
+        if !keep(entries[i], minimum, filter) { continue }
+        out.push_str(if a.json { to_json(entries[i]) } else { render(entries[i], color) })
+        out.push_byte('\n')
+    }
+    bl.out(out.to_str() ?? "")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Tty, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let a = cli.parse<Args>(std.os.args())?
+        let .Some(minimum) = level_rank(a.level) else {
+            std.sys.Stdio.eprintln("bllog: unknown level: ${a.level}")
+            return 2
+        }
+        let filter: Option<regex.Matcher> = .None
+        if !a.grep.is_empty() {
+            filter = bl.matcher(a.grep, false, false)
+            if filter is .None {
+                std.sys.Stdio.eprintln("bllog: invalid regex: ${a.grep}")
+                return 2
+            }
+        }
+        let files: Vec<str> = if a.journal { [] } else { a.files.clone() }
+        let offsets: Vec<u64> = []
+        for _ in files {
+            offsets.push(0)
+        }
+        let offset = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+        let src = Source { files, offsets, offset }
+        if a.cli || a.json || !std.sys.Stdio.is_tty(1) {
+            let color = !a.json && bl.color_on(a.no_color)
+            print(poll(mut src, a), a, minimum, filter, color)
+            while a.follow {
+                std.sys.Clock.sleep(std.time.millis(500))
+                print(poll(mut src, a), a, minimum, filter, color)
+            }
+        } else {
+            interactive(a, mut src, minimum, filter)?
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bllog: terminal error: $kind")
+            1
+        }
+        u => cli.report(u),
+    }
+}
+
+test "levels" {
+    assert level_rank("WARNING") == .Some(3)
+    assert level_rank("loud") == .None
+    assert line_level("2026 ERROR: boom") == 4
+    assert line_level("[warn] low disk") == 3
+    assert line_level("terrorist information") == 2
+}
+
+test "time and journal lines" {
+    assert format_time(0) == "1970-01-01 00:00:00"
+    assert format_time(1_735_689_599) == "2024-12-31 23:59:59"
+    let e = journal_entry("{\"__REALTIME_TIMESTAMP\":\"1000000\",\"PRIORITY\":\"3\",\"SYSLOG_IDENTIFIER\":\"sshd\",\"_PID\":\"9\",\"MESSAGE\":\"bad \\\"key\\\"\"}", 0)
+    assert e.level == 4 && e.source == "sshd[9]" && e.message == "bad \"key\"" && e.time == "1970-01-01 00:00:01"
+    assert keep(e, 4, .None) && !keep(Entry { time: "", level: 1, source: "", message: "x" }, 2, .None)
+}
