@@ -51,7 +51,12 @@ pub struct Node {
     pub items: u64 = 0
     pub is_dir: bool
     pub ino: u64 = 0
+    /// A symlink or socket.
+    pub special: bool = false
+    /// This entry could not be read.
     pub failed: bool = false
+    /// Something below it could not be read.
+    pub partial: bool = false
 }
 
 /// What a scan skips.
@@ -101,7 +106,8 @@ fn read_dir(
                 nodes.push(Node { name: e.name.clone(), parent, size: 0, disk: 0, is_dir: false, failed: true })
                 continue
             }
-            let is_dir = std.sys.stat_mode(info) & 0o170000 == 0o040000
+            let kind = std.sys.stat_mode(info) & 0o170000
+            let is_dir = kind == 0o040000
             let ino = if !is_dir && std.sys.stat_nlink(info) > 1 { std.sys.stat_ino(info) } else { 0 }
             let at = nodes.len()
             nodes.push(Node {
@@ -111,6 +117,7 @@ fn read_dir(
                 disk: std.sys.stat_blocks(info).to_u64() * 512,
                 is_dir,
                 ino,
+                special: kind == 0o120000 || kind == 0o140000,
             })
             if is_dir && !skip.dirs.contains(full) && (skip.dev == 0 || std.sys.stat_dev(info) == skip.dev) {
                 pending.push(Pending { path: full, node: at })
@@ -202,27 +209,33 @@ pub fn scan(root: str, skip: Skip, pattern: str, parallel: bool) -> Vec<Node> ne
     nodes
 }
 
-/// Adds every child into its parent. A hard-linked file counts once in each directory that
+/// What an empty directory weighs in apparent size, as in `rsdu`.
+const EMPTY_DIR_SIZE: u64 = 512
+
+/// Adds every child into its parent. A directory's own apparent size is not counted. A hard-linked file counts once in each directory that
 /// holds any of its names, as `ncdu` does. Parents always sit before their children, so one
 /// backwards pass is enough.
 pub fn aggregate(mut nodes: Vec<Node>) {
     for n in mut nodes {
         n.own_size = n.size
         n.own_disk = n.disk
+        if n.is_dir { n.size = 0 }
     }
     for k in 1..nodes.len() {
         let i = nodes.len() - k
+        if nodes[i].is_dir && nodes[i].items == 0 { nodes[i].size = EMPTY_DIR_SIZE }
         let parent = nodes[i].parent
         let linked = nodes[i].ino > 0
         let size = if linked { 0 } else { nodes[i].size }
         let disk = if linked { 0 } else { nodes[i].disk }
         let items = nodes[i].items + 1
-        let failed = nodes[i].failed
+        let broken = nodes[i].failed || nodes[i].partial
         nodes[parent].size += size
         nodes[parent].disk += disk
         nodes[parent].items += items
-        if failed { nodes[parent].failed = true }
+        if broken { nodes[parent].partial = true }
     }
+    if !nodes.is_empty() && nodes[0].items == 0 { nodes[0].size = EMPTY_DIR_SIZE }
     let counted: Set<(u64, u64)> = []
     for i in 1..nodes.len() {
         let ino = nodes[i].ino
@@ -280,12 +293,23 @@ pub fn largest_files(nodes: Vec<Node>, count: u64, apparent: bool) -> Vec<u64> {
     best
 }
 
+/// `rsdu`'s markers: `!` unreadable, `.` partly read, `e` empty, `@` special, `H` hard link.
+pub fn flag_of(n: Node) -> str {
+    if n.failed { "!" }
+    else if n.partial { "." }
+    else if n.is_dir && n.items == 0 { "e" }
+    else if n.special { "@" }
+    else if n.ino > 0 { "H" }
+    else { " " }
+}
+
 fn line(nodes: Vec<Node>, i: u64, apparent: bool, count: bool, color: bool) -> str {
-    let flag = if nodes[i].failed { "!" } else if nodes[i].ino > 0 { "H" } else { " " }
+    let flag = flag_of(nodes[i])
     let size = bl.paint(color, "33", bl.rpad(bl.human(metric(nodes[i], apparent)), 11))
     let name = bl.clean(nodes[i].name)
     let shown = if nodes[i].is_dir { bl.paint(color, "34", "/$name") } else { name }
-    let items = if count { " ${bl.rpad("${nodes[i].items}", 9)}" } else { "" }
+    let held: u64 = if nodes[i].is_dir { nodes[i].items } else { 1 }
+    let items = if count { " ${bl.rpad(bl.count(held), 9)}" } else { "" }
     "$flag $size$items $shown"
 }
 
@@ -301,13 +325,14 @@ fn full_path(nodes: Vec<Node>, i: u64) -> str {
     path
 }
 
-fn tree_lines(nodes: Vec<Node>, kids: Vec<Vec<u64>>, at: u64, level: u64, a: Args, color: bool, mut out: str) {
-    let name = if at == 0 { bl.clean(nodes[0].name) } else { bl.clean(nodes[at].name) }
+/// One line per entry with its full path, down to `--depth` levels.
+fn tree_lines(nodes: Vec<Node>, kids: Vec<Vec<u64>>, at: u64, path: str, level: u64, a: Args, color: bool, mut out: str) {
+    let shown = bl.clean(path)
     let size = bl.paint(color, "33", bl.rpad(bl.human(metric(nodes[at], a.show_apparent_size)), 11))
-    out.push("$size ${std.text.repeat("  ", level)}$name\n")
-    if level >= a.depth { return }
+    out.push("$size ${if nodes[at].is_dir { bl.paint(color, "34", shown) } else { shown }}\n")
+    if level >= a.depth || !nodes[at].is_dir { return }
     for child in sorted(nodes, kids[at], 's', a.show_apparent_size) {
-        tree_lines(nodes, kids, child, level + 1, a, color, mut out)
+        tree_lines(nodes, kids, child, child_path(path, nodes[child].name), level + 1, a, color, mut out)
     }
 }
 
@@ -324,7 +349,7 @@ pub fn report(nodes: Vec<Node>, a: Args, color: bool) -> str {
             out.push("${bl.rpad(bl.human(metric(nodes[i], apparent)), 11)} ${bl.clean(full_path(nodes, i))}\n")
         }
     } else if a.depth > 0 {
-        tree_lines(nodes, children(nodes), 0, 0, a, color, mut out)
+        tree_lines(nodes, children(nodes), 0, nodes[0].name, 0, a, color, mut out)
     } else {
         let kids = children(nodes)
         for i in sorted(nodes, kids[0], 's', apparent) {
@@ -518,12 +543,23 @@ test "totals, hard links and report" {
     ]
     aggregate(mut nodes)
     // The linked pair counts once at the root and once inside `d`.
-    assert nodes[0].disk == 119 && nodes[0].size == 116 && nodes[0].items == 4
-    assert nodes[1].disk == 18 && nodes[1].size == 6
+    assert nodes[0].disk == 119 && nodes[0].size == 105 && nodes[0].items == 4
+    assert nodes[1].disk == 18 && nodes[1].size == 5
     let kids = children(nodes)
     assert sorted(nodes, kids[0], 's', false)[0] == 1
     assert sorted(nodes, kids[0], 's', true)[0] == 4
     assert full_path(nodes, 2) == "/r/d/a"
     assert largest_files(nodes, 2, true) == [4, 2]
     assert export_json(nodes).contains("{\"name\":\"/r\",\"asize\":10,\"dsize\":100}")
+}
+
+test "empty and unreadable directories" {
+    let nodes: Vec<Node> = [
+        Node { name: "/r", parent: NO_PARENT, size: 10, disk: 0, is_dir: true },
+        Node { name: "e", parent: 0, size: 4096, disk: 0, is_dir: true },
+        Node { name: "x", parent: 0, size: 4096, disk: 0, is_dir: true, failed: true },
+    ]
+    aggregate(mut nodes)
+    assert nodes[0].size == 1024 && flag_of(nodes[0]) == "."
+    assert flag_of(nodes[1]) == "e" && flag_of(nodes[2]) == "!"
 }

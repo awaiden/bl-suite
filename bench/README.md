@@ -11,28 +11,29 @@ python3 -I bench/bench.py path/to/rsdu path/to/bldu SOME_DIR /usr
 
 | case | rsdu | bldu | bldu / rsdu | CPU rsdu / bldu | peak RSS rsdu / bldu |
 |---|---|---|---|---|---|
-| total (`-n -s`) | 180 ms | 435 ms | 2.42x | 1.64 s / 2.36 s | 24 / 126 MiB |
-| listing (`-n`) | 187 ms | 452 ms | 2.42x | 1.68 s / 2.37 s | 22 / 125 MiB |
-| top 20 files (`-n -t 20`) | 185 ms | 407 ms | 2.20x | 1.72 s / 2.36 s | 96 / 127 MiB |
-| JSON export (`-o -`) | 251 ms | 575 ms | 2.29x | 1.89 s / 2.53 s | 94 / 206 MiB |
-| total, 1 thread | 963 ms | 1435 ms | 1.49x | 0.96 s / 1.42 s | 15 / 137 MiB |
+| total (`-n -s`) | 153 ms | 305 ms | 1.99x | 1.58 s / 2.08 s | 22 / 126 MiB |
+| listing (`-n`) | 154 ms | 422 ms | 2.73x | 1.60 s / 2.34 s | 23 / 127 MiB |
+| top 20 files (`-n -t 20`) | 327 ms | 457 ms | 1.40x | 1.93 s / 2.43 s | 96 / 127 MiB |
+| JSON export (`-o -`) | 257 ms | 587 ms | 2.29x | 1.90 s / 2.52 s | 95 / 206 MiB |
+| total, 1 thread | 827 ms | 1214 ms | 1.47x | 0.82 s / 1.21 s | 15 / 136 MiB |
 
 ## `/usr` (about 270k entries, 14 GiB)
 
 | case | rsdu | bldu | bldu / rsdu | CPU rsdu / bldu | peak RSS rsdu / bldu |
 |---|---|---|---|---|---|
-| total (`-n -s`) | 64 ms | 135 ms | 2.12x | 0.52 s / 0.66 s | 7 / 43 MiB |
-| listing (`-n`) | 61 ms | 138 ms | 2.27x | 0.51 s / 0.67 s | 7 / 50 MiB |
-| top 20 files (`-n -t 20`) | 77 ms | 135 ms | 1.76x | 0.56 s / 0.67 s | 34 / 42 MiB |
-| JSON export (`-o -`) | 88 ms | 186 ms | 2.11x | 0.58 s / 0.70 s | 34 / 74 MiB |
-| total, 1 thread | 289 ms | 421 ms | 1.46x | 0.29 s / 0.42 s | 5 / 39 MiB |
+| total (`-n -s`) | 61 ms | 126 ms | 2.08x | 0.50 s / 0.62 s | 7 / 42 MiB |
+| listing (`-n`) | 63 ms | 112 ms | 1.79x | 0.50 s / 0.59 s | 7 / 50 MiB |
+| top 20 files (`-n -t 20`) | 65 ms | 108 ms | 1.67x | 0.50 s / 0.59 s | 34 / 42 MiB |
+| JSON export (`-o -`) | 69 ms | 158 ms | 2.30x | 0.51 s / 0.64 s | 34 / 75 MiB |
+| total, 1 thread | 285 ms | 361 ms | 1.27x | 0.28 s / 0.36 s | 5 / 39 MiB |
 
 ## Reading the numbers
 
-- `rsdu` is faster in every case. Earlier runs on the same machine gave ratios between 1.6x
-  and 2.4x for the parallel cases, so treat the second digit as noise.
-- **Same answers:** totals and the per-directory listing match `rsdu` on both trees' checked
-  output (sizes and item counts, including hard-link accounting).
+- `rsdu` is faster in every case. The machine was not idle and repeated runs moved parallel
+  ratios between 1.4x and 2.7x (1.3x to 1.5x single-threaded), so read them as "about half the
+  speed", not as exact figures.
+- **Same answers:** 8289 output rows were identical on three trees across `-C`, `-a -C`, `-s`,
+  `-s -a`, `-t 20` and `--depth 2` (sizes, item counts, markers, hard-link accounting).
 - **Memory:** `bldu` always keeps every entry in memory with full path strings queued per level;
   `rsdu` can drop most of that when it only needs a total.
 - **Parallelism:** `bldu` scans one tree level at a time and waits for the level to finish;

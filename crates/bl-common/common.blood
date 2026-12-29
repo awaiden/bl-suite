@@ -1,6 +1,15 @@
 /// Shared formatting, text and terminal helpers for every bloodtools program.
 namespace bl
 
+/// `n / div` in tenths, ties to even as Rust's `{:.1}` does. Splits off the whole part first
+/// so huge values do not overflow.
+priv fn one_decimal(n: u64, div: u64) -> u64 {
+    let rest = n % div * 10
+    let tenths = n / div * 10 + rest / div
+    let twice = rest % div * 2
+    if twice > div || (twice == div && tenths % 2 == 1) { tenths + 1 } else { tenths }
+}
+
 /// `1536` -> `1.5 KiB`.
 pub fn human(n: u64) -> str {
     let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
@@ -11,10 +20,18 @@ pub fn human(n: u64) -> str {
         i += 1
     }
     if i == 0 { return "$n B" }
-    // Rounded to one decimal, without the overflow of `n * 10` on huge values.
-    let tenths = n / div * 10 + (n % div * 10 + div / 2) / div
+    let tenths = one_decimal(n, div)
     let unit = units[i]
     "${tenths / 10}.${tenths % 10} $unit"
+}
+
+/// Short decimal count: `999`, `48.2k`, `1.5M`.
+pub fn count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let div: u64 = if n >= 1_000_000_000 { 1_000_000_000 } else if n >= 1_000_000 { 1_000_000 } else { 1000 }
+    let unit = if div == 1000 { "k" } else if div == 1_000_000 { "M" } else { "G" }
+    let tenths = one_decimal(n, div)
+    "${tenths / 10}.${tenths % 10}$unit"
 }
 
 /// Seconds -> `2d 3h 4m`.
@@ -189,7 +206,9 @@ pub fn capture(program: str, args: [str]) -> str needs { std.sys.Process } {
 test "formats sizes and durations" {
     assert human(0) == "0 B"
     assert human(1536) == "1.5 KiB"
+    assert human(100_925_440) == "96.2 MiB"
     assert human(1996) == "1.9 KiB" && human(2047) == "2.0 KiB"
+    assert count(999) == "999" && count(48165) == "48.2k" && count(1_540_000) == "1.5M"
     assert human(1048576) == "1.0 MiB"
     assert duration(90061) == "1d 1h 1m"
     assert tenths(123) == "12.3"
